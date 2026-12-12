@@ -16,8 +16,8 @@ use crate::dynamic::{AggregatedDynamicDeps, DynamicTraceIndex, base_nodeid};
 use crate::parser::{
     ChangedSymbols, DB_FIXTURES, DYN_MASK_AUDITED_IO, DYN_MASK_CONTENT_IO, DYN_MASK_EXEC,
     DYN_MASK_EXISTENCE_IO, DYN_MASK_IMPORT, DYN_MASK_PARSE_FALLBACK, GuardedReflectiveReexport,
-    ParsedPyFile, SymbolKind, TYPE_REGISTRY_TAINT_PREFIX, TestNode, TypeRegistryKind,
-    can_contain_registry, is_reflect_taint_reason, parse_python_file,
+    ParsedPyFile, SymbolKind, TYPE_EXPORT_TAINT_PREFIX, TYPE_REGISTRY_TAINT_PREFIX, TestNode,
+    TypeRegistryKind, can_contain_registry, is_reflect_taint_reason, parse_python_file,
     parse_python_file_with_registry_scan,
 };
 use crate::receipt::ConfidenceTier;
@@ -1130,11 +1130,35 @@ fn dataclass_field_witness(file: &str, qualname: &str, lines: &BTreeSet<u32>) ->
     witness
 }
 
-fn verified_type_registry_reason(
+fn type_export_witness(file: &ParsedPyFile, binding: &str) -> String {
+    format!(
+        "\0type-export:{}\0{binding}\0{}",
+        file.rel_path, file.raw_hash
+    )
+}
+
+fn verified_module_binding(
     file: &ParsedPyFile,
     reason: &str,
     trace: &AggregatedDynamicDeps,
 ) -> bool {
+    if let Some(binding) = reason.strip_prefix(TYPE_EXPORT_TAINT_PREFIX) {
+        // A version comparison alone says nothing about the live module.
+        // Every case must have observed the function branch on these bytes.
+        // Invoking that wrapper still requires ordinary reflective execution.
+        return trace.verified_symbols
+            && trace.verified_reflect_lines
+            && file.guarded_type_exports.contains_key(binding)
+            && trace
+                .verified_reexport_bindings
+                .contains(&type_export_witness(file, binding))
+            && trace
+                .executed_symbols
+                .contains(&format!("{}::<module>", file.rel_path))
+            && !trace
+                .executed_symbols
+                .contains(&format!("{}::{binding}", file.rel_path));
+    }
     reason
         .strip_prefix(TYPE_REGISTRY_TAINT_PREFIX)
         .and_then(|binding| file.passive_type_registries.get(binding))
@@ -1506,6 +1530,28 @@ enum MetadataRootDependency {
 struct MetadataInventoryDependency {
     dirs: BTreeSet<String>,
     symbol_paths: BTreeSet<String>,
+}
+
+// Reflection line events also include operations such as unaudited stat
+// calls. Only a known evaluation site can corroborate an inventory while
+// its own test remains ineligible for reuse.
+fn inventory_evaluation_site(reason: &str, files: &BTreeMap<String, ParsedPyFile>) -> bool {
+    let Some((path, symbol)) = reason
+        .strip_prefix("dynamic:reflect_line:")
+        .and_then(|key| key.split_once("::"))
+    else {
+        return false;
+    };
+    files.get(path).is_some_and(|py| {
+        !py.parse_fallback
+            && py
+                .symbol_reflect_lines
+                .get(symbol)
+                .is_some_and(|lines| !lines.is_empty())
+            && py.symbols.get(symbol).is_some_and(
+                |def| matches!(def.taint_reasons.as_slice(), [tag] if tag == "call:reflect.eval"),
+            )
+    })
 }
 
 /// Full compiled repository dependency graph and BLAKE3 index.
@@ -2043,8 +2089,15 @@ impl DependencyGraph {
             &path_to_module,
             &module_to_all_paths,
         );
-        if scan_registry_exposures {
-            for parsed in py_files.values_mut() {
+        for parsed in py_files.values_mut() {
+            // A third-party framework may define similar classes without a
+            // repository reflection site. Only predict collection work for
+            // bases imported from a module in this project.
+            parsed.collection_reflection_hint |= parsed
+                .collection_field_modules
+                .iter()
+                .any(|module| module_to_path.contains_key(module));
+            if scan_registry_exposures {
                 parsed.type_registry_exposures = Default::default();
             }
         }
@@ -4287,7 +4340,7 @@ impl DependencyGraph {
                             }
                             if has_verified_reflect_lines
                                 && !deferred_teardown
-                                && self_py.is_some_and(|p| verified_type_registry_reason(p, r, d))
+                                && self_py.is_some_and(|p| verified_module_binding(p, r, d))
                             {
                                 return false;
                             }
@@ -4773,14 +4826,32 @@ impl DependencyGraph {
                     if !deps.has_verified_inventory_dirs() || py_files.get(file)?.parse_fallback {
                         return None;
                     }
+                    let mut dirs = BTreeSet::new();
                     let mut covered = 0;
                     for &idx in tests_by_file.get(file)? {
                         let base = index.by_base_nodeid.get(&base_nodeid(&tests[idx].nodeid))?;
                         if !verified_trace_flags[idx].0
                             || !verified_trace_flags[idx].1
-                            || !base.taint_reasons.is_empty()
                             || test_has_untraced_non_fn_fixture[idx]
                             || per_test_deferred_non_fn_teardown[idx]
+                        {
+                            return None;
+                        }
+                        // A warned family must still run. It can corroborate a
+                        // clean family's inventory only for known reflection
+                        // sites in the current source, never introduce one.
+                        if base.taint_reasons.is_empty() {
+                            dirs.extend(
+                                base.metadata_inventory_dirs
+                                    .intersection(&deps.metadata_inventory_dirs)
+                                    .cloned(),
+                            );
+                        } else if !test_safety[idx].is_tainted()
+                            || !verified_trace_flags[idx].2
+                            || !base
+                                .taint_reasons
+                                .iter()
+                                .all(|reason| inventory_evaluation_site(reason, &py_files))
                         {
                             return None;
                         }
@@ -4788,13 +4859,13 @@ impl DependencyGraph {
                     }
                     // Extra dynamic siblings and records attributed to a different file
                     // cannot furnish coverage for this file's shared cache closure.
-                    if covered != deps.dynamic_test_count {
+                    if dirs.is_empty() || covered != deps.dynamic_test_count {
                         return None;
                     }
                     Some((
                         file.clone(),
                         MetadataInventoryDependency {
-                            dirs: deps.metadata_inventory_dirs.clone(),
+                            dirs,
                             symbol_paths: deps.inventory_symbol_paths()?,
                         },
                     ))
@@ -5060,7 +5131,10 @@ impl DependencyGraph {
                     exec_reflect_reasons.extend(
                         test.taint_reasons
                             .iter()
-                            .filter(|reason| reason.starts_with(TYPE_REGISTRY_TAINT_PREFIX))
+                            .filter(|reason| {
+                                reason.starts_with(TYPE_REGISTRY_TAINT_PREFIX)
+                                    || reason.starts_with(TYPE_EXPORT_TAINT_PREFIX)
+                            })
                             .cloned(),
                     );
                 }
@@ -5098,7 +5172,7 @@ impl DependencyGraph {
                                 if is_reflect_taint_reason(r)
                                     && !(has_verified_reflect_lines
                                         && !deferred_teardown
-                                        && verified_type_registry_reason(p, r, d))
+                                        && verified_module_binding(p, r, d))
                                 {
                                     out.push(r.clone());
                                 }
@@ -5552,6 +5626,15 @@ impl DependencyGraph {
                 out.insert(
                     format!("\0reexport:{}", reexport.witness(rel, line)),
                     vec![(line, line)],
+                );
+            }
+            for (binding, site) in &py.guarded_type_exports {
+                out.insert(
+                    type_export_witness(py, binding),
+                    vec![
+                        (site.alias_line, site.alias_line),
+                        (site.definition_line, site.definition_line),
+                    ],
                 );
             }
             if let Some(module) = self.path_to_module.get(rel) {

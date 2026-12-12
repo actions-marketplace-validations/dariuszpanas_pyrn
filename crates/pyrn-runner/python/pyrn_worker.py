@@ -143,19 +143,12 @@ _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
         "winreg.SaveKey",
     }
 )
+_DIRECTORY_AUDIT_EVENTS = frozenset(
+    {"os.listdir", "os.scandir", "glob.glob", "glob.glob/2", "pathlib.Path.glob", "pathlib.Path.rglob"}
+)
 _AUDIT_EVENTS = (
-    frozenset(
-        {
-            "open",
-            "os.listdir",
-            "os.scandir",
-            "sqlite3.connect",
-            "glob.glob",
-            "glob.glob/2",
-            "pathlib.Path.glob",
-            "pathlib.Path.rglob",
-        }
-    )
+    frozenset({"open", "sqlite3.connect"})
+    | _DIRECTORY_AUDIT_EVENTS
     | _SOCKETPAIR_EXEMPT_EVENTS
     | _CTYPES_INIT_EXEMPT_EVENTS
     | _DIRECT_TAINT_AUDIT_EVENTS
@@ -1010,6 +1003,17 @@ def _record_audit_asset_path(
 _UNVERIFIED_DIRECTORY_PATH_TAINT = "dynamic:unverified_directory_path"
 
 
+def _record_directory_error(
+    tracer: _WorkerTracer,
+    cap: _TestCapture | None,
+    col_cap: _CollectionCapture | None,
+) -> None:
+    # An fd or an unresolvable path in a plugin may refer to any checkout directory.
+    if cap is None and col_cap is not None and _custom_collection_hook_active(tracer):
+        tracer._retained_collection_cap.taint_reasons.add(_UNVERIFIED_DIRECTORY_PATH_TAINT)
+    _record_audit_external_taint(tracer, cap, col_cap)
+
+
 def _record_audit_dir_path(
     tracer: _WorkerTracer,
     cap: _TestCapture | None,
@@ -1050,7 +1054,7 @@ def _record_audit_dir_path(
             tracer.non_benign_venv_src_prefixes,
             tracer._root_norm_prefix,
         ):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
         return
 
     taint = None
@@ -1080,6 +1084,24 @@ def _record_audit_dir_path(
             if taint is not None:
                 col_cap.taint_reasons.add(taint)
                 tracer.record_import_taint(caller_rel, taint)
+        elif _custom_collection_hook_active(tracer):
+            # Pluggy also enumerates entry points while registering plugins.
+            # Keep its own distribution search on the framework path. An
+            # actual scan by the hook (even on the same stack) stays broad.
+            if (
+                rel == "." and taint is None and path_arg == str(tracer.root)
+                and not tracer._metadata_root_boot_watch and tracer._entrypoint_lookup is not None
+            ):
+                with contextlib.suppress(Exception):
+                    if tracer._entrypoint_lookup(event):
+                        return
+            # A plugin can keep DirEntry data in pytestconfig or module state.
+            # Its scan matters even if no test also looks up metadata here.
+            retained = tracer._retained_collection_cap
+            if rel is not None:
+                retained.listed_dirs.add(rel)
+            if taint is not None:
+                retained.taint_reasons.add(taint)
         elif rel is not None and rel != "." and tracer._metadata_root_guard is not None:
             # Count every veto immediately. Only a verified return may retire
             # its own observation, even if another reader used the same path.
@@ -1378,7 +1400,10 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     observe_collection_only = tracer is None
     if observe_collection_only:
         tracer = _COLLECTION_ASSET_OBSERVER
-        if tracer is None or event != "open":
+        if tracer is None or (
+            event != "open"
+            and (event not in _DIRECTORY_AUDIT_EVENTS or not _custom_collection_hook_active(tracer))
+        ):
             return
     if event == "exec" and getattr(tracer, "_guarded_signatures", None):
         tracer.record_guarded_signature_evaluation()
@@ -1534,12 +1559,12 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     elif event in ("os.listdir", "os.scandir"):
         path_arg = args[0] if (args and args[0] is not None) else "."
         if isinstance(path_arg, int) or not isinstance(path_arg, (str, bytes, os.PathLike)):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         try:
             dir_str = os.fsdecode(path_arg)
         except (TypeError, ValueError):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         # Only the exact native call in a pending stock lookup can defer its listing.
         # A failed or interrupted lookup flushes the original stat as a broad dependency.
@@ -1576,7 +1601,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         root_dir = args[2] if (event == "glob.glob/2" and len(args) > 2) else None
         dir_fd = args[3] if (event == "glob.glob/2" and len(args) > 3) else None
         if dir_fd is not None:
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         if not isinstance(path_arg, (str, bytes, os.PathLike)):
             return
@@ -1584,13 +1609,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             pat_raw = os.fsdecode(path_arg)
             if root_dir is not None:
                 if not isinstance(root_dir, (str, bytes, os.PathLike)):
-                    _record_audit_external_taint(tracer, cap, col_cap)
+                    _record_directory_error(tracer, cap, col_cap)
                     return
                 target_path = os.path.join(os.fsdecode(root_dir), pat_raw)
             else:
                 target_path = pat_raw
         except (TypeError, ValueError):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         if not pat_raw:
             return
@@ -1604,13 +1629,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if not isinstance(base_arg, (str, bytes, os.PathLike)) or not isinstance(
             pat_arg, (str, bytes, os.PathLike)
         ):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         try:
             base_str = os.fsdecode(base_arg)
             pat_str = os.fsdecode(pat_arg)
         except (TypeError, ValueError):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         if event == "pathlib.Path.rglob":
             _record_audit_dir_path(tracer, cap, col_cap, base_str or ".")
@@ -1878,6 +1903,7 @@ def _top_sym_from_qualname(qualname: str) -> str:
 _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
 _REEXPORT_PREFIX = "\x00reexport:"
+_TYPE_EXPORT_PREFIX = "\x00type-export:"
 _TYPE_REGISTRY_PREFIX = "\x00type-registry:"
 _DATACLASS_FIELDS_PREFIX = "\x00dataclass-fields:"
 _INTERPRETER_PREFIX_LINES = "\x00prefix:"
@@ -2380,12 +2406,20 @@ def _resolved_type_eval_guard() -> Any:
         for index, start in enumerate(ops):
             if start.positions.lineno != line or start.opname != "LOAD_GLOBAL":
                 continue
-            site = ops[index : index + 7]
+            # A directly imported _eval_type has neither a LOAD_ATTR nor the
+            # fourth argument of the version-dispatch wrapper. A branch can
+            # jump to this load, but never into the arguments or the call.
+            imported = (
+                start.argval == "_eval_type" and start.arg & 1
+                and index + 4 < len(ops) and ops[index + 4].opname == "CALL"
+            )
+            size = 6 if imported else 7
+            site = ops[index : index + size]
             if (
-                len(site) != 7
+                len(site) != size
                 or any(op.is_jump_target for op in site[1:])
                 or (index and ops[index - 1].positions.lineno == line)
-                or (index + 7 < len(ops) and ops[index + 7].positions.lineno == line)
+                or (index + size < len(ops) and ops[index + size].positions.lineno == line)
             ):
                 return None
             # CPython emits a LINE event on argument lines and again when
@@ -2397,18 +2431,19 @@ def _resolved_type_eval_guard() -> Any:
             )
             if direct_call(site):
                 arg = site[2]
-                return start.offset, start.argval, arg.opname, arg.argval, False, continuations
-            argument, globalns, localns, type_params, call, finish = site[1:]
+                return start.offset, start.argval, arg.opname, arg.argval, "module", continuations
+            argument, *namespaces, call, finish = site[1:]
             if (
                 start.argval == "_eval_type"
                 and start.arg & 1
                 and load_value(argument)
-                and all(passive_namespace(load) for load in (globalns, localns, type_params))
+                and all(passive_namespace(load) for load in namespaces)
                 and call.opname == "CALL"
-                and call.arg == 4
+                and call.arg == (3 if imported else 4)
                 and finish.opname in ("STORE_FAST", "RETURN_VALUE")
             ):
-                return start.offset, start.argval, argument.opname, argument.argval, True, continuations
+                kind = "import" if imported else "wrapper"
+                return start.offset, start.argval, argument.opname, argument.argval, kind, continuations
             return None
         return None
 
@@ -2484,7 +2519,7 @@ def _resolved_type_eval_guard() -> Any:
             if result is None or offset != result[0]:
                 return False
             remaining = tuple(event for event in result[5] if event[1] in tainted_lines)
-        _, target_name, arg_op, arg_name, forwarded, _ = result
+        _, target_name, arg_op, arg_name, kind, _ = result
         if thread_count() or gettrace() is not None or getprofile() is not None:
             return False
         if any(get_tool(i) is not None for i in range(6) if i not in tool_ids):
@@ -2501,8 +2536,8 @@ def _resolved_type_eval_guard() -> Any:
             or type(types) is not ModuleType
         ):
             return False
-        module_name = target_name
-        if forwarded:
+        binding = target_name
+        if kind == "wrapper":
             wrapper = globals_.get(target_name)
             if (
                 not native_version
@@ -2521,11 +2556,12 @@ def _resolved_type_eval_guard() -> Any:
                 if len(forwarding_plans) >= 128:
                     forwarding_plans.clear()
                 forwarding_plans[id(wrapper_code)] = forward_entry
-            module_name = forward_entry[1]
-            if module_name is None:
+            binding = forward_entry[1]
+            if binding is None:
                 return False
         verified = (
-            globals_.get(module_name) is typing
+            # Import bindings and typing._eval_type can change independently.
+            globals_.get(binding) is (evaluator if kind == "import" else typing)
             and all(plain_namespace(namespace) for namespace in (stock_typing, stock_types, stock_builtins))
             and all(type(klass) is type for klass in checked_types)
             and not native_isinstance(value, checked_types)
@@ -3396,6 +3432,29 @@ def _metadata_root_guard(tracer: _WorkerTracer) -> Any:
             return None
         return metadata.__dict__
 
+    def entrypoint_lookup(event: str | None) -> bool:
+        namespace = stock_metadata()
+        # Skip this check, the directory recorder and the audit or stat callback.
+        frame = get_frame(3)
+        if namespace is None or frame.f_globals is not namespace:
+            return False
+        if event == "os.listdir":
+            if not reviewed_child(frame.f_code) or frame.f_lasti != _METADATA_LISTDIR:
+                return False
+            for digest in (_METADATA_LOOKUP_CODE, _METADATA_LOOKUP_IMPL_CODE, _METADATA_METHOD_CACHE_CODE):
+                frame = frame.f_back
+                if not matches_code(frame.f_code, digest):
+                    return False
+        elif event is not None or native_id(frame.f_code) not in tracer._metadata_lookup_codes:
+            return False
+        for digest in (_METADATA_FASTPATH_SEARCH_CODE, _METADATA_FINDER_GENERATOR_CODE):
+            frame = frame.f_back
+            if frame.f_globals is not namespace or not matches_code(frame.f_code, digest):
+                return False
+        return frame.f_back.f_code is tracer._entrypoint_loader
+
+    tracer._entrypoint_lookup = entrypoint_lookup
+
     def quiet(tool: int, repo_tool: int) -> bool:
         return (
             native_type(sys) is ModuleType and _AUDIT_HOOK_INSTALLED
@@ -4136,8 +4195,8 @@ def _resolved_signature_guard() -> Any:
         # native lookup only when __class__ has its ordinary data descriptor.
         return native_class_lookup(cls)
 
-    def positional_partial_guard() -> Any:
-        """Verify CPython's additional branch for one bound positional argument."""
+    def bound_argument_guard() -> Any:
+        """Verify the signature helpers that remove a bound positional parameter."""
         import itertools
 
         if any(type(module) is not ModuleType for module in (itertools, enum, types)):
@@ -4206,6 +4265,13 @@ def _resolved_signature_guard() -> Any:
         bound_members = native_members(bound_type, ("arguments", "_signature"))
         bound_members["__init__"] = native_class_dict.__get__(bound_type)["__init__"]
         helper_bindings = {name: module_dict[name] for name in module_helpers}
+        bound_method = module_dict.get("_signature_bound_method")
+        bound_method_code = None
+        if (
+            type(bound_method) is FunctionType
+            and dump_code(bound_method.__code__, 2) == dump_code(module_codes["_signature_bound_method"], 2)
+        ):
+            bound_method_code = bound_method.__code__
         helper_specs = [
             (fn, module_codes[name], ((),) if name == "_signature_get_partial" else None, None)
             for name, fn in helper_bindings.items()
@@ -4285,29 +4351,64 @@ def _resolved_signature_guard() -> Any:
                     return False
             return True
 
-        def unwrap_partial(target, still_parked):
+        def unwrap_bound(target, still_parked, checkpoint):
             if (
-                type(target) is not partial or (still_parked is None and thread_count())
+                (still_parked is None and thread_count())
                 or any(type(module) is not ModuleType for module in (itertools, enum, types, inspect))
             ):
                 return None
-            fn, args, keywords = target.func, target.args, target.keywords
-            namespace = target.__dict__
+            is_partial = type(target) is partial
+            if is_partial:
+                wrapped, args, keywords = target.func, target.args, target.keywords
+                namespace = target.__dict__
+                if (
+                    type(namespace) is not dict or namespace
+                    or type(args) is not tuple or len(args) != 1
+                    or not any(type(args[0]) is primitive for primitive in primitive_types)
+                    or type(keywords) is not dict or keywords
+                ):
+                    return None
+            else:
+                wrapped = target
+            is_method = type(wrapped) is MethodType
+            if is_method:
+                # CPython recurses on the underlying callable, then drops the
+                # receiver with Signature.replace. Never look up the method
+                # again on the receiver or resolve an application descriptor.
+                if (
+                    checkpoint is None or bound_method_code is None
+                    or lookup(module_dict, "_signature_bound_method") is not bound_method
+                    or bound_method.__code__ is not bound_method_code
+                    or bound_method.__globals__ is not module_dict
+                    or bound_method.__builtins__ is not builtin_dict
+                    or not matches_defaults(bound_method, None, None)
+                ):
+                    return None
+                fn = wrapped.__func__
+            else:
+                fn = wrapped
+
+            def same_binding():
+                return (not is_method or wrapped.__func__ is fn) and (
+                    not is_partial or (
+                        target.func is wrapped and target.args is args
+                        and target.keywords is keywords and not keywords
+                        and target.__dict__ is namespace and not namespace
+                    )
+                )
+
             if (
-                type(namespace) is not dict or namespace
-                or type(fn) is not FunctionType
+                type(fn) is not FunctionType
                 or type(fn.__dict__) is not dict
                 or (fn.__defaults__ is not None and type(fn.__defaults__) is not tuple)
-                or type(args) is not tuple or len(args) != 1
-                or not any(type(args[0]) is primitive for primitive in primitive_types)
-                or type(keywords) is not dict or keywords
             ):
                 return None
             code = fn.__code__
             annotations = fn.__annotations__
             int_enum_bases = native_bases.__get__(int_enum)
+            required_args = 2 if is_method and is_partial else 1
             if (
-                not code.co_argcount or code.co_kwonlyargcount
+                code.co_argcount < required_args or code.co_kwonlyargcount
                 or code.co_flags & (4 | 8)  # CO_VARARGS | CO_VARKEYWORDS
                 or any(
                     type(name) is not str or not name.isidentifier() or iskeyword(name)
@@ -4340,13 +4441,13 @@ def _resolved_signature_guard() -> Any:
                 )
             ):
                 return None
-            return fn, args, keywords, namespace
+            return fn, same_binding
 
-        return unwrap_partial
+        return unwrap_bound
 
-    check_partial = None
+    check_bound = None
     with contextlib.suppress(AttributeError, KeyError, StopIteration, TypeError, ValueError):
-        check_partial = positional_partial_guard()
+        check_bound = bound_argument_guard()
 
     def operand(frame: Any, line: int) -> Any:
         code = frame.f_code
@@ -4406,13 +4507,13 @@ def _resolved_signature_guard() -> Any:
     if timeout_guard is not None:
         with contextlib.suppress(Exception):
             trio_guard = _signature_trio_guard(sha256, dump_code)
-    partial_checkpoint = None
+    binding_checkpoint = None
     if (
-        trio_guard is not None and check_partial is not None
+        timeout_guard is not None and check_bound is not None
         and type(partial) is type and partial.__flags__ & (1 << 8)
     ):
         with contextlib.suppress(Exception):
-            partial_checkpoint = _native_reentry_guard()
+            binding_checkpoint = _native_reentry_guard()
 
     def check(
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
@@ -4428,15 +4529,18 @@ def _resolved_signature_guard() -> Any:
             # Inspect evaluates the truth, length and indexed values of these defaults.
             if positional_defaults is not None and type(positional_defaults) is not type(()):
                 return None
-        elif check_partial is None or type(target) is not partial:
+        elif check_bound is None or (type(target) is not partial and type(target) is not MethodType):
             return None
         still_parked = unchanged = None
-        if thread_count():
+        threaded = thread_count()
+        if type(target) is MethodType or (
+            type(target) is partial and (threaded or type(target.func) is MethodType)
+        ):
+            unchanged = binding_checkpoint() if binding_checkpoint is not None else None
+            if unchanged is None:
+                return None
+        if threaded:
             if collecting and trio_guard is not None:
-                if not target_is_function:
-                    unchanged = partial_checkpoint() if partial_checkpoint is not None else None
-                    if unchanged is None:
-                        return None
                 still_parked = trio_guard[1]()
             elif target_is_function and active_item is not None and timeout_guard is not None:
                 ticket = timeout_guard[0](active_item)
@@ -4451,10 +4555,10 @@ def _resolved_signature_guard() -> Any:
                 or any(get_tool(index) is not None for index in range(6) if index not in tool_ids)
             ):
                 return None
-            checked = check_partial(target, still_parked)
+            checked = check_bound(target, still_parked, unchanged)
             if checked is None or (still_parked is None and thread_count()):
                 return None
-            fn, args, keywords, namespace = checked
+            fn, same_binding = checked
         # matching() iterates .items(). A function can replace its attribute
         # dictionary with a subclass whose method signature inspection never calls.
         attributes = fn.__dict__
@@ -4527,21 +4631,18 @@ def _resolved_signature_guard() -> Any:
             return None
         target_code = fn.__code__
         if unchanged is not None:
-            def same_binding() -> bool:
-                return (
-                    target.func is fn and fn.__code__ is target_code and target.args is args
-                    and target.keywords is keywords and not keywords
-                    and target.__dict__ is namespace and not namespace
-                )
+            def binding_intact() -> bool:
+                quiet = not thread_count() if still_parked is None else still_parked()
+                return quiet and fn.__code__ is target_code and same_binding() and unchanged()
 
-            if not still_parked() or operand(frame, line) is not target or not same_binding() or not unchanged():
+            if operand(frame, line) is not target or not binding_intact():
                 return None
 
             def confirmed(signature_frame: Any, result: Any) -> bool:
                 local = signature_frame.f_locals
                 return (
                     type(result) is signature_type and type(local) is dict and lookup(local, "obj") is target
-                    and same_binding() and still_parked() and unchanged()
+                    and binding_intact()
                 )
 
             return target_code, confirmed
@@ -4582,7 +4683,7 @@ def _expand_reflect_symbol_lines(
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
-        if sym_key.startswith((_REEXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX, _TYPE_REGISTRY_PREFIX)):
+        if sym_key.startswith((_REEXPORT_PREFIX, _TYPE_EXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX, _TYPE_REGISTRY_PREFIX)):
             continue
         if sym_key.startswith(_INTERPRETER_PREFIX_VALUE):
             value = sym_key[len(_INTERPRETER_PREFIX_VALUE):]
@@ -4683,6 +4784,48 @@ def _reexport_plans(raw: Any) -> dict[str, dict[int, tuple[str, ...] | None]]:
             None if lineno in sites else (witness, binding, receiver, member, owner_module, provider_file, provider_module)
         )
     return plans
+
+
+_TypeExportPlan = namedtuple("_TypeExportPlan", "witness rel binding alias definition")
+
+
+def _type_export_plans(raw: Any) -> dict[str, _TypeExportPlan]:
+    plans = {}
+    if type(raw) is not dict:
+        return plans
+    for key, spans in raw.items():
+        if type(key) is not str or not key.startswith(_TYPE_EXPORT_PREFIX):
+            continue
+        parts = key[len(_TYPE_EXPORT_PREFIX):].split("\x00")
+        if len(parts) != 3 or not all(parts):
+            continue
+        rel, binding, digest = parts
+        if (
+            not binding.isidentifier() or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+            or type(spans) is not list or len(spans) != 2
+            or not all(
+                type(pair) is list and len(pair) == 2 and all(type(n) is int for n in pair)
+                and pair[0] == pair[1] for pair in spans
+            )
+            or not 0 < spans[0][0] < spans[1][0]
+        ):
+            continue
+        # Only a single, unambiguous export per module is reviewed.
+        plans[rel] = None if rel in plans else _TypeExportPlan(key, rel, binding, spans[0][0], spans[1][0])
+    return {rel: plan for rel, plan in plans.items() if plan is not None}
+
+
+def _type_export_owner(scope: dict) -> bool:
+    # Never resolve an attribute on a user module or compare a user dictionary key.
+    if type(scope) is not dict or not all(type(key) is str for key in scope):
+        return False
+    name = scope.get("__name__")
+    if type(name) is not str or type(sys) is not ModuleType or type(sys.modules) is not dict:
+        return False
+    for key, owner in dict.items(sys.modules):
+        if type(key) is str and key == name:
+            return type(owner) is ModuleType and vars(owner) is scope
+    return False
 
 
 _TypeRegistryPlan = namedtuple(
@@ -4877,7 +5020,59 @@ def _type_registry_guard() -> Any:
             return operation == ("CONTAINS_OP", 0) and type(value) is type
         return operation == ("CALL", 2) and any(type(value) is cls for cls in safe_instance_types)
 
-    return declaration, matches, consumer
+    get_frame = sys._getframe
+    get_local, set_local = monitoring.get_local_events, monitoring.set_local_events
+    return_event = monitoring.events.PY_RETURN
+
+    def start_export(code, plan, tools):
+        # A LINE event precedes MAKE_FUNCTION. Check the same module frame's
+        # successful return before attesting which object was actually bound.
+        if (
+            not _AUDIT_HOOK_INSTALLED or _UNVERIFIED_AUDIT_CALLBACK or not quiet_interpreter(tools)
+            or get_local(tools[0], code) or return_event != 4
+        ):
+            return None
+        frame = get_frame(2)
+        scope = frame.f_globals
+        if (
+            frame.f_code is not code or frame.f_locals is not scope or not _type_export_owner(scope)
+            or plan.binding in scope or not any(line == plan.alias for _, _, line in code.co_lines())
+        ):
+            return None
+        (target,) = (
+            child for child in code.co_consts
+            if type(child) is CodeType and child.co_firstlineno == plan.definition
+            and type(child.co_qualname) is str and child.co_qualname == plan.binding
+            and type(child.co_filename) is str and child.co_filename == code.co_filename
+        )
+        frame_id = id(frame)
+
+        def finish(returned):
+            set_local(tools[0], code, 0)
+            if not returned:
+                return None
+            current = get_frame(2)
+            if (
+                id(current) != frame_id or current.f_globals is not scope or current.f_code is not code
+                or not quiet_interpreter(tools) or not _type_export_owner(scope)
+            ):
+                return None
+            fn = scope.get(plan.binding)
+            if type(fn) is FunctionType and fn.__globals__ is scope and fn.__code__ is target:
+                return scope, plan.binding, fn, target
+            return None
+
+        set_local(tools[0], code, return_event)
+        return finish
+
+    native_export_hooks = all(
+        type(fn) is BuiltinFunctionType and fn.__self__ is owner and fn.__name__ == name
+        for fn, owner, name in (
+            (get_frame, sys, "_getframe"), (get_local, monitoring, "get_local_events"),
+            (set_local, monitoring, "set_local_events"),
+        )
+    )
+    return (declaration, matches, consumer), start_export if native_export_hooks else None
 
 
 def _passive_reexport_guard() -> Any:
@@ -5169,6 +5364,9 @@ class _WorkerTracer:
 
         self._item_dict = vars(Node).get("__dict__")
         dispatch = PluginManager._hookexec
+        loader = PluginManager.load_setuptools_entrypoints
+        self._entrypoint_loader = loader.__code__ if type(loader) is FunctionType else None
+        self._entrypoint_lookup = None
         self._collection_dispatch_code = dispatch.__code__ if type(dispatch) is FunctionType else None
         self._collection_hook_impl = HookImpl
         self._trusted_pytest_dir = trusted_pytest_dir
@@ -5196,12 +5394,13 @@ class _WorkerTracer:
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         self._check_resolved_type_eval: Any = None
         self._check_type_registry: Any = None
+        self._check_type_export: Any = None
         self._check_resolved_signature: Any = None
         self._signature_evaluation_code: CodeType | None = None
         self._signature_return_proof: tuple[CodeType, Any, Any] | None = None
         self._signature_trio_guard: Any = None
         self._signature_return_armed = False
-        self._pending_signature: tuple[Any, Any, str, str] | None = None
+        self._pending_signature: tuple[Any, Any, str, str, int] | None = None
         self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
         self._loaded_module_guard: Any = None
         self._loaded_module_lines: dict[int, tuple[int, int, int]] = {}
@@ -5224,7 +5423,9 @@ class _WorkerTracer:
             with contextlib.suppress(Exception):
                 self._loaded_module_guard = _loaded_module_path_guard()
             with contextlib.suppress(Exception):
-                self._check_type_registry = _type_registry_guard()
+                guards = _type_registry_guard()
+                if guards is not None:
+                    self._check_type_registry, self._check_type_export = guards
             with contextlib.suppress(Exception):
                 self._check_resolved_type_eval = _resolved_type_eval_guard()
             with contextlib.suppress(Exception):
@@ -5249,6 +5450,9 @@ class _WorkerTracer:
             self._interpreter_prefix_specs, self._interpreter_prefix_value,
         ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
         self._reexport_specs = _reexport_plans(reflect_symbol_lines)
+        self._type_export_specs = _type_export_plans(reflect_symbol_lines)
+        self._type_export_seen: dict[str, CodeType | None] = {}
+        self._pending_type_exports: dict[int, tuple[_TypeExportPlan, Any]] = {}
         self._type_registry_specs = _type_registry_plans(reflect_symbol_lines)
         self._type_registry_snapshots: dict[str, _TypeRegistrySnapshot] = {}
         self._verified_reexports: dict[str, tuple[dict[str, Any], str, FunctionType, CodeType]] = {}
@@ -5458,6 +5662,8 @@ class _WorkerTracer:
             reexport_sites = self._reexport_specs.get(sym_key)
             if reexport_sites:
                 tainted_lines = (tainted_lines or frozenset()) | frozenset(reexport_sites)
+        if code.co_name == "<module>" and (export := self._type_export_specs.get(rel)):
+            tainted_lines = (tainted_lines or frozenset()) | frozenset((export.alias, export.definition))
         for plan in self._type_registry_specs.get(rel, ()):
             spans = (plan.declaration,) if code.co_name == "<module>" else plan.consumers
             tainted_lines = (tainted_lines or frozenset()) | frozenset(
@@ -5605,6 +5811,25 @@ class _WorkerTracer:
         _, rel, sym_key, tainted_lines = entry
         if lineno is not None and lineno not in tainted_lines:
             return sys.monitoring.DISABLE
+        export = self._type_export_specs.get(rel) if code.co_name == "<module>" else None
+        export_line = export is not None and lineno in (export.alias, export.definition)
+        if export_line:
+            # An observed alias escapes the repository. A reload or a
+            # second declaration cannot rehabilitate an earlier escape.
+            finish = None
+            if (
+                lineno == export.definition and self._type_export_seen.get(rel) is code
+                and self._check_type_export is not None and _ACTIVE_TRACER is self
+                and rel not in self._stale_reflect_files and id(code) not in self._pending_type_exports
+                and export.witness not in self._invalid_reexports
+            ):
+                with contextlib.suppress(Exception):
+                    finish = self._check_type_export(code, export, (self.tool_id, self.repo_tool_id))
+            if finish is not None:
+                self._pending_type_exports[id(code)] = export, finish
+            else:
+                self._invalid_reexports.add(export.witness)
+                self._verified_reexports.pop(export.witness, None)
         loaded_lines = self._loaded_module_lines.get(id(code))
         if loaded_lines is not None:
             lookup_line, path_line, return_offset = loaded_lines
@@ -5630,7 +5855,8 @@ class _WorkerTracer:
                         return None
                 self._taint_unfinished_loaded_module_path()
         if (
-            self._observe_type_registry_line(code, rel, lineno)
+            (self._observe_type_registry_line(code, rel, lineno) or export_line)
+            and lineno not in self._reexport_specs.get(sym_key, ())
             and lineno not in self._reflect_lines.get(sym_key, ())
             and lineno not in (self._cwd_abspath_specs or {}).get(sym_key, ())
             and lineno not in self._interpreter_prefix_specs.get(f"{rel}::{code.co_qualname}", ())
@@ -5804,7 +6030,7 @@ class _WorkerTracer:
         self._taint_unfinished_signature()
         if not self._arm_signature_return():
             return False
-        self._pending_signature = (frame, confirmed, rel, sym_key)
+        self._pending_signature = (frame, confirmed, rel, sym_key, _SIGNATURE_MONITOR_EPOCH)
         return True
 
     def _on_signature_return(self, code: CodeType, _offset: int, result: Any) -> None:
@@ -5812,13 +6038,13 @@ class _WorkerTracer:
         proof = self._signature_return_proof
         if pending is None or proof is None or proof[0] is not code:
             return
-        caller, confirmed, _, _ = pending
+        caller, confirmed, _, _, epoch = pending
         _, get_frame, _ = proof
         try:
             frame = get_frame(1)
             if frame.f_code is not code or frame.f_back is not caller:
                 return
-            if confirmed(frame, result):
+            if epoch == _SIGNATURE_MONITOR_EPOCH and confirmed(frame, result) and epoch == _SIGNATURE_MONITOR_EPOCH:
                 self._pending_signature = None
                 return
         except Exception:
@@ -5849,11 +6075,24 @@ class _WorkerTracer:
                 return
             frame = frame.f_back
 
+    def _discard_pending_type_exports(self) -> None:
+        for _, finish in self._pending_type_exports.values():
+            with contextlib.suppress(Exception):
+                finish(False)
+        self._pending_type_exports.clear()
+
     def update_reflect_symbol_lines(self, raw: Any) -> None:
         if raw is None:
             return
         self._reset_loaded_module_paths()
         new_map, new_gctx, new_cwd, new_prefix, prefix_value = _expand_reflect_symbol_lines(raw)
+        self._discard_pending_type_exports()
+        exports = _type_export_plans(raw)
+        for rel, plan in self._type_export_specs.items():
+            if exports.get(rel) != plan:
+                self._verified_reexports.pop(plan.witness, None)
+                self._invalid_reexports.add(plan.witness)
+        self._type_export_specs = exports
         reexports = _reexport_plans(raw)
         if reexports != self._reexport_specs:
             self._verified_reexports.clear()
@@ -5992,6 +6231,7 @@ class _WorkerTracer:
         self._metadata_root_receipt = None
         self._taint_unfinished_signature()
         self._taint_unfinished_loaded_module_path()
+        self._discard_pending_type_exports()
         self.active = None
         self.collect_cap = None
         if _ACTIVE_TRACER is self:
@@ -6013,6 +6253,7 @@ class _WorkerTracer:
                     self._interpreter_prefix_specs, self._interpreter_prefix_value,
                 ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
                 self._reexport_specs = _reexport_plans(reflect_symbol_lines)
+                self._type_export_specs = _type_export_plans(reflect_symbol_lines)
                 self._verified_reexports.clear()
                 self._invalid_reexports.clear()
                 self._dataclass_field_specs = _dataclass_field_plans(reflect_symbol_lines)
@@ -6051,6 +6292,7 @@ class _WorkerTracer:
             return
         self._reset_metadata_root()
         self._reset_loaded_module_paths()
+        self._discard_pending_type_exports()
         self._installed = False
         self.active = None
         self.collect_cap = None
@@ -6108,6 +6350,7 @@ class _WorkerTracer:
         self._metadata_monitor = None
         self._stock_directory_monitor = None
         self._metadata_root_guard = None
+        self._entrypoint_lookup = None
         self._metadata_root_codes.clear()
         self._metadata_lookup_codes.clear()
         self._fork_registration_codes.clear()
@@ -6146,6 +6389,7 @@ class _WorkerTracer:
         if not changed_rels:
             return
         self._taint_unfinished_loaded_module_path()
+        self._discard_pending_type_exports()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
         self._type_registry_snapshots.clear()
@@ -6434,7 +6678,14 @@ class _WorkerTracer:
         use = self._metadata_root_use
         self._metadata_root_use = None
         if use is not None:
-            if absent and use.rel != ".":
+            if use.caller is None and isinstance(use.cap, _CollectionCapture):
+                # A registered hook can consult a memoized root lookup. Its
+                # result survives the unit just like an ordinary plugin scan.
+                if absent:
+                    self._retained_collection_cap.metadata_root_absent = True
+                else:
+                    self._retained_collection_cap.listed_dirs.add(use.rel)
+            elif absent and use.rel != ".":
                 use.cap.metadata_inventory_dirs.add(use.rel)
                 if use.caller is not None:
                     self._import_captures.record(use.caller, "metadata_inventory_dirs", use.rel)
@@ -6488,7 +6739,7 @@ class _WorkerTracer:
                 self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
                 self.raw_root_str, self.raw_root_lower, self._caller_filename_cache,
             )
-            if caller is None:
+            if caller is None and (rel != "." or not _custom_collection_hook_active(self)):
                 return False
         elif rel in cap.listed_dirs:
             return False
@@ -6623,6 +6874,18 @@ class _WorkerTracer:
         self._endpoint_context_codes[id(code)] = (code, previous, memo_return, id(frame.f_globals))
 
     def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
+        if self._pending_type_exports and (pending := self._pending_type_exports.pop(id(code), None)):
+            export, finish = pending
+            returned = (
+                value is None and _ACTIVE_TRACER is self and not _UNVERIFIED_AUDIT_CALLBACK
+                and export.witness not in self._invalid_reexports
+                and self._type_export_seen.get(export.rel) is code
+            )
+            with contextlib.suppress(Exception):
+                observed = finish(returned)
+                if observed is not None:
+                    self._verified_reexports[export.witness] = observed
+            return
         scan = self._stock_directory_monitor
         if scan is not None and (code is scan.fill or code is scan.scandir):
             pending, scan.pending = scan.pending, None
@@ -6723,9 +6986,21 @@ class _WorkerTracer:
             with contextlib.suppress(Exception):
                 self._signature_trio_guard[0](code, self.repo_tool_id, self._arm_signature_return)
         rel, is_symlink = self._repo_code_path(code)
+        watch_export = False
         if rel is not None:
             cid = id(code)
             self._repo_code_rels[cid] = (code, rel, is_symlink)
+            if code.co_name == "<module>" and (export := self._type_export_specs.get(rel)):
+                watch_export = True
+                if (
+                    rel in self._type_export_seen or is_symlink or rel in self._stale_reflect_files
+                    or _ACTIVE_TRACER is not self or not self.capture_symbols or self.untraced_imports_occurred
+                ):
+                    self._type_export_seen[rel] = None
+                    self._verified_reexports.pop(export.witness, None)
+                    self._invalid_reexports.add(export.witness)
+                else:
+                    self._type_export_seen[rel] = code
             cap = self.active
             if cap is not None:
                 self._fired_repo_codes[cid] = code
@@ -6741,7 +7016,7 @@ class _WorkerTracer:
                         sys.monitoring.set_local_events(
                             repo_tid, code, sys.monitoring.events.PY_START
                         )
-        return None if watch_root else sys.monitoring.DISABLE
+        return None if watch_root or watch_export else sys.monitoring.DISABLE
 
     def _on_repo_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
@@ -6955,7 +7230,15 @@ class _WorkerTracer:
             try:
                 verified_reexports = [
                     witness for witness, (scope, name, fn, code) in self._verified_reexports.items()
-                    if all(type(key) is str for key in scope)
+                    if (
+                        not witness.startswith(_TYPE_EXPORT_PREFIX)
+                        or (
+                            not self.untraced_imports_occurred and not _UNVERIFIED_AUDIT_CALLBACK
+                            and witness[len(_TYPE_EXPORT_PREFIX):].partition("\x00")[0] + "::<module>" in exec_sym
+                            and _type_export_owner(scope)
+                        )
+                    )
+                    and all(type(key) is str for key in scope)
                     and scope.get(name) is fn
                     and fn.__code__ is code
                 ]
@@ -6984,7 +7267,14 @@ class _WorkerTracer:
         # collection, shared imports and cached fixtures. Never serialize entry names.
         if cap.listed_dirs or cap.metadata_inventory_dirs:
             rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs)
-            if not taint_reasons and (verified := cap.metadata_inventory_dirs - cap.listed_dirs):
+            # A reflection warning still forces this case to execute. Keep its
+            # independent directory evidence for clean siblings, but only for
+            # observed reflection sites. Any ordinary listing still wins.
+            if (verified := cap.metadata_inventory_dirs - cap.listed_dirs) and all(
+                reason.startswith("dynamic:reflect_line:")
+                and reason.removeprefix("dynamic:reflect_line:") in cap.executed_symbols
+                for reason in taint_reasons
+            ):
                 rec["metadata_inventory_dirs"] = sorted(verified)
         if cap.metadata_root_absent and "." not in cap.listed_dirs:
             rec["metadata_root_absent"] = True
@@ -13494,7 +13784,8 @@ def main() -> int:
     # Leave room for the rest of Hello under the supervisor's 64 KiB limit.
     # Omitting the field tells the daemon to recycle this worker before reuse.
     # Retained early data reads have no per-request version proof in the daemon.
-    if capture_boot_trace and not early_boot_requires_restart:
+    retained = tracer._retained_collection_cap
+    if capture_boot_trace and not early_boot_requires_restart and not (retained.listed_dirs or retained.taint_reasons):
         absent_assets = sorted(tracer._boot_absent_assets)
         if len(json.dumps(absent_assets, separators=(",", ":"), ensure_ascii=True)) <= 48 * 1024:
             hello["boot_absent_assets"] = absent_assets
@@ -13519,7 +13810,7 @@ def main() -> int:
                 break
             if cmd == "invalidate":
                 # Plugin objects survive the normal reset between daemon requests.
-                if tracer._retained_collection_cap.read_assets:
+                if retained.read_assets or retained.listed_dirs or retained.taint_reasons:
                     recycle_reason = "worker restart required: a collection hook read checkout data"
                     break
                 inv_paths = msg.get("changed_paths") or []
@@ -13764,7 +14055,7 @@ def main() -> int:
                 tracer.pause()
                 tracer.untraced_imports_occurred = True
                 # Cold workers use the same trace flag for boot and every unit.
-                # A daemon can observe collection opens without enabling test tracing.
+                # A daemon can observe collection reads without enabling test tracing.
                 if capture_boot_trace:
                     _COLLECTION_ASSET_OBSERVER = tracer
 
@@ -14046,7 +14337,7 @@ def main() -> int:
                         or capture.metadata_root_absent
                         or _UNVERIFIED_DIRECTORY_PATH_TAINT in capture.taint_reasons
                     )
-                    for capture in (tracer._boot_collect_cap, tracer._unit_collect_cap)
+                    for capture in (tracer._boot_collect_cap, retained, tracer._unit_collect_cap)
                 )
             ):
                 seen_empty: set[str] = set()

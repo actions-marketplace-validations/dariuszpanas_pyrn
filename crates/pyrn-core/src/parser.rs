@@ -20,6 +20,7 @@ pub(crate) use type_registry::can_contain_registry;
 pub use type_registry::{TypeRegistryCandidate, TypeRegistryKind};
 
 pub(crate) const TYPE_REGISTRY_TAINT_PREFIX: &str = "call:reflect.type_registry.";
+pub(crate) const TYPE_EXPORT_TAINT_PREFIX: &str = "call:reflect.type_export.";
 
 use crate::config::PyrnConfig;
 use crate::tree::{DOMAIN_AST_BLOB, DOMAIN_AST_PREAMBLE, DOMAIN_AST_SYMBOL};
@@ -213,6 +214,13 @@ impl GuardedReflectiveReexport {
     }
 }
 
+/// A version-dependent alias needs a live witness of the alternative definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct GuardedTypeExport {
+    pub alias_line: u32,
+    pub definition_line: u32,
+}
+
 /// Complete extracted AST metadata for one Python file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedPyFile {
@@ -234,10 +242,13 @@ pub struct ParsedPyFile {
     /// their decorator/default/annotation header references).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub eager_taint_referenced_names: BTreeSet<String>,
-    /// An import may inspect a callback or invoke a local reflective function.
+    /// An import may inspect a callback, evaluate model fields or call a reflective function.
     /// Optional placement hint. Older parse records can omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collection_reflection_hint: bool,
+    /// Candidate base modules to resolve against the checkout during graph construction.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) collection_field_modules: BTreeSet<String>,
     pub parse_fallback: bool,
     pub imports: Vec<ImportRef>,
     pub pytest_plugins: Vec<String>,
@@ -448,6 +459,9 @@ pub struct ParsedPyFile {
     /// Conditional reflective escapes whose original taint remains until verified at runtime.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guarded_reflective_reexports: BTreeMap<u32, GuardedReflectiveReexport>,
+    /// Missing evidence leaves the conditional evaluator escape tainted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) guarded_type_exports: BTreeMap<String, GuardedTypeExport>,
     /// Module-level constructor registries whose local reads are confined to type checks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passive_type_registries: BTreeMap<String, TypeRegistryCandidate>,
@@ -936,6 +950,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         namespace_bindings: &module_bound_names,
         passive_type_registries,
         current_type_registry: None,
+        current_type_export: None,
         verified_builtins_aliases,
         dunder_file_shadowed,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
@@ -1052,8 +1067,16 @@ pub(crate) fn parse_python_file_with_registry_scan(
         ctx.scan_top_level_metadata(stmt);
     }
     ctx.prescan_reflective_returning_fns(&suite);
-    for stmt in &suite {
+    let mut guarded_type_exports = BTreeMap::new();
+    for (idx, stmt) in suite.iter().enumerate() {
+        if let Stmt::If(branch) = stmt
+            && let Some((binding, site)) = ctx.guarded_type_export(&suite, idx, branch)
+        {
+            ctx.current_type_export = Some(branch.body[0].range());
+            guarded_type_exports.insert(binding, site);
+        }
         ctx.visit_top_stmt(stmt);
+        ctx.current_type_export = None;
     }
 
     let mut conditional_symbol_taint_reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1296,8 +1319,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
     }
 
     // Merely referring to a reflective function (for example, putting it in
-    // a dispatch table) doesn't run it. Limit this scheduling hint to direct
-    // calls in top-level expressions and initializers. Do not alter taints.
+    // a dispatch table) doesn't run it. Keep placement separate from taints.
     let collection_reflection_hint = decorated_parameter_call
         || (!symbol_reflect_lines.is_empty() && suite.iter().any(|stmt| {
             let value = match stmt {
@@ -1448,6 +1470,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         initializer_preamble_referenced_names,
         eager_taint_referenced_names,
         collection_reflection_hint,
+        collection_field_modules: collection_field_modules(&suite, &provenance),
         parse_fallback: false,
         imports: ctx.imports,
         pytest_plugins: ctx.pytest_plugins,
@@ -1523,6 +1546,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         invoked_return_callees: ctx.invoked_return_callees,
         module_attribute_bindings,
         guarded_reflective_reexports: BTreeMap::new(),
+        guarded_type_exports,
         passive_type_registries: ctx.passive_type_registries,
         passive_surface: passive_provider::analyze(&suite).map(Box::new),
         type_registry_exposures: if scan_registry_exposures {
@@ -1900,6 +1924,39 @@ fn collect_class_taint_and_eager_refs(
     }
 }
 
+/// An imported base can evaluate a subclass's fields during construction.
+/// A union or subscript may require resolving inner types. An annotation in
+/// a method or a class nested in a test cannot predict collection this way.
+fn collection_field_modules(suite: &[Stmt], provenance: &TopLevelProvenance) -> BTreeSet<String> {
+    let mut modules = BTreeSet::new();
+    for stmt in suite {
+        let Stmt::ClassDef(class) = stmt else {
+            continue;
+        };
+        let has_field = class.body.iter().any(|stmt| {
+            let Stmt::AnnAssign(field) = stmt else {
+                return false;
+            };
+            matches!(field.target.as_ref(), Expr::Name(_))
+                && match field.annotation.as_ref() {
+                    Expr::Subscript(_) => true,
+                    Expr::BinOp(op) => op.op == Operator::BitOr,
+                    _ => false,
+                }
+        });
+        if has_field {
+            for base in class.bases() {
+                if provenance.is_import_available_at(base)
+                    && let Some((module, _)) = provenance.resolve_verified_qualname(base, None)
+                {
+                    modules.insert(module);
+                }
+            }
+        }
+    }
+    modules
+}
+
 /// A decorator can inspect another callable supplied to a dependency factory
 /// in a parameter default or annotation. This is a collection scheduling hint,
 /// never a statement about whether the decorator or its argument actually runs.
@@ -1934,6 +1991,27 @@ fn has_named_parameter_call(parameters: &Parameters) -> bool {
     let mut found = NamedArgument::default();
     found.visit_parameters(parameters);
     found.0
+}
+
+/// Visit declarations in every nested scope, including unreachable branches.
+fn visit_scope_declarations(stmts: &[Stmt], visit: impl FnMut(&[ast::Identifier])) {
+    use ruff_python_ast::visitor::{self, Visitor};
+
+    struct ScopeDeclarations<F>(F);
+
+    impl<'a, F: FnMut(&[ast::Identifier])> Visitor<'a> for ScopeDeclarations<F> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(decl) => (self.0)(&decl.names),
+                Stmt::Nonlocal(decl) => (self.0)(&decl.names),
+                _ => visitor::walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, _expr: &'a Expr) {}
+    }
+
+    ScopeDeclarations(visit).visit_body(stmts);
 }
 
 struct SymbolTable {
@@ -1990,7 +2068,16 @@ fn extract_symbol_table(
         )
     });
 
+    let may_declare_scope = source.contains("global") || source.contains("nonlocal");
     for (idx, stmt) in suite.iter().enumerate() {
+        // CPython checks global/nonlocal bindings when compiling the module.
+        // Hash the whole enclosing definition: renaming an outer parameter can
+        // invalidate an unchanged nested nonlocal. Its references remain lazy.
+        if may_declare_scope && matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            visit_scope_declarations(std::slice::from_ref(stmt), |_| {
+                preamble_indices.insert(idx);
+            });
+        }
         // Module docstring (`"""..."""`) is a pure expression constant at stmt 0 — keep in preamble
         match stmt {
             Stmt::FunctionDef(f) => {
@@ -6682,6 +6769,7 @@ fn fallback_parsed(
         initializer_preamble_referenced_names: None,
         eager_taint_referenced_names: BTreeSet::new(),
         collection_reflection_hint: false,
+        collection_field_modules: BTreeSet::new(),
         parse_fallback: true,
         imports,
         pytest_plugins: Vec::new(),
@@ -6759,6 +6847,7 @@ fn fallback_parsed(
         invoked_return_callees: Vec::new(),
         module_attribute_bindings: BTreeMap::new(),
         guarded_reflective_reexports: BTreeMap::new(),
+        guarded_type_exports: BTreeMap::new(),
         passive_type_registries: BTreeMap::new(),
         type_registry_exposures: TypeRegistryExposures::default(),
         passive_surface: None,
@@ -7091,6 +7180,7 @@ struct ExtractCtx<'a> {
     namespace_bindings: &'a BTreeSet<String>,
     passive_type_registries: BTreeMap<String, TypeRegistryCandidate>,
     current_type_registry: Option<String>,
+    current_type_export: Option<ruff_text_size::TextRange>,
     /// Top-level `import builtins [as alias]` bindings proved never shadowed, mutated, deleted,
     /// escaped outside direct read-only attribute access (`alias.<attr>` in `Load` ctx with
     /// non-dunder `<attr>`), or rebound anywhere in the file.
@@ -7743,6 +7833,111 @@ impl ExtractCtx<'_> {
             }
             _ => {}
         }
+    }
+
+    /// A conditional re-export of typing.get_type_hints is an evaluator escape
+    /// until the runner witnesses the other branch on this exact source.
+    fn guarded_type_export(
+        &mut self,
+        suite: &[Stmt],
+        idx: usize,
+        branch: &ast::StmtIf,
+    ) -> Option<(String, GuardedTypeExport)> {
+        let ([Stmt::Assign(alias)], [fallback]) = (&branch.body[..], &branch.elif_else_clauses[..])
+        else {
+            return None;
+        };
+        let ([Expr::Name(target)], Expr::Name(rhs), [Stmt::FunctionDef(def)]) =
+            (&alias.targets[..], alias.value.as_ref(), &fallback.body[..])
+        else {
+            return None;
+        };
+        let binding = target.id.as_str();
+        let prov = self.provenance;
+        if fallback.test.is_some()
+            || rhs.id.as_str() != "get_type_hints"
+            || def.name.as_str() != binding
+            || def.is_async
+            || !def.decorator_list.is_empty()
+            || def.type_params.is_some()
+            || !is_valid_py_ident(binding)
+            || binding.starts_with("__")
+            || is_shared_module_hook_name(binding)
+            || is_forbidden_collection_binding(binding, self.config, None)
+            || !prov.is_from_origin("get_type_hints", &["typing"], "get_type_hints", None)
+            || !prov.is_import_available_at(&alias.value)
+            || !prov.is_module_origin("sys", "sys", None)
+            || ["sys", "get_type_hints", "*"]
+                .iter()
+                .any(|name| self.nested_rebindings.contains(*name))
+        {
+            return None;
+        }
+
+        let Expr::Compare(test) = branch.test.as_ref() else {
+            return None;
+        };
+        let [Expr::Attribute(attr), Expr::Tuple(version)] = &test.operands[..] else {
+            return None;
+        };
+        let [Expr::NumberLiteral(major), Expr::NumberLiteral(minor)] = &version.elts[..] else {
+            return None;
+        };
+        if !matches!(&test.ops[..], [ast::CmpOp::Lt])
+            || attr.attr.as_str() != "version_info"
+            || !matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "sys")
+            || !prov.is_import_available_at(&attr.value)
+            || !matches!(&major.value, ast::Number::Int(n) if n.as_i32() == Some(3))
+            || !matches!(&minor.value, ast::Number::Int(n) if n.as_i32().is_some())
+            || suite[..idx].iter().any(|stmt| match stmt {
+                Stmt::Import(imp) => imp.is_lazy,
+                Stmt::ImportFrom(imp) => imp.is_lazy,
+                _ => false,
+            })
+        {
+            return None;
+        }
+        // Only these two statements may bind the export. The header can also
+        // assign to module names from a default or an annotation.
+        let mut rebound = false;
+        collect_stmt_named_expr_targets_shallow(&fallback.body[0], &mut |name| {
+            rebound |= name == binding;
+        });
+        if rebound
+            || suite_binds_ident_anywhere(&suite[..idx], binding)
+            || suite_binds_ident_anywhere(&suite[idx + 1..], binding)
+            || suite_binds_ident_anywhere(&def.body, binding)
+        {
+            return None;
+        }
+        // A line event must identify exactly the assignment, including for
+        // multiline conditions and statements separated by semicolons.
+        let before = self.source[..alias.range.start().to_usize()]
+            .rsplit('\n')
+            .next()?;
+        let after = self.source[alias.range.end().to_usize()..]
+            .split('\n')
+            .next()?
+            .trim_start();
+        if !before.trim().is_empty() || !(after.is_empty() || after.starts_with('#')) {
+            return None;
+        }
+        let alias_line = self.byte_offset_to_line_1based(alias.range.start().into());
+        let definition_line = self.byte_offset_to_line_1based(def.range.start().into());
+        if alias_line != self.byte_offset_to_line_1based(u32::from(alias.range.end()) - 1)
+            || definition_line <= alias_line
+            || definition_line
+                >= self.byte_offset_to_line_1based(def.body.first()?.range().start().into())
+        {
+            return None;
+        }
+        Some((
+            binding.to_owned(),
+            GuardedTypeExport {
+                alias_line,
+                definition_line,
+            },
+        ))
     }
 
     fn visit_top_stmt(&mut self, stmt: &Stmt) {
@@ -9013,6 +9208,7 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::Assign(a) => {
+                let taint_start = taints.len();
                 let tracked_loader_alias =
                     self.record_loader_assign(&a.targets, &a.value, is_local);
                 if !tracked_loader_alias
@@ -9077,6 +9273,16 @@ impl ExtractCtx<'_> {
                 }
                 if !tracked_loader_alias {
                     self.visit_expr(&a.value, taints);
+                }
+                // Escape tracking and the ordinary name visit can both flag the
+                // same load. Tag only this assignment's deduplicated reason.
+                if self.current_type_export == Some(a.range)
+                    && let [Expr::Name(target)] = a.targets.as_slice()
+                    && let Some(reason) = taints[taint_start..]
+                        .iter_mut()
+                        .find(|reason| reason.as_str() == "call:reflect.eval")
+                {
+                    *reason = format!("{TYPE_EXPORT_TAINT_PREFIX}{}", target.id);
                 }
             }
             Stmt::AugAssign(a) => {
@@ -11753,28 +11959,6 @@ impl ExtractCtx<'_> {
         body: &[Stmt],
         outer: &BTreeMap<String, bool>,
     ) {
-        use ruff_python_ast::visitor::{self, Visitor};
-
-        struct RemoveSharedBindings<'a>(&'a mut BTreeSet<String>);
-
-        impl<'ast> Visitor<'ast> for RemoveSharedBindings<'_> {
-            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-                let names = match stmt {
-                    Stmt::Global(decl) => &decl.names,
-                    Stmt::Nonlocal(decl) => &decl.names,
-                    _ => {
-                        visitor::walk_stmt(self, stmt);
-                        return;
-                    }
-                };
-                for name in names {
-                    self.0.remove(name.as_str());
-                }
-            }
-
-            fn visit_expr(&mut self, _expr: &'ast Expr) {}
-        }
-
         let mut locals: BTreeSet<_> = self
             .path_instance_aliases()
             .into_iter()
@@ -11786,10 +11970,11 @@ impl ExtractCtx<'_> {
 
         // A bare assignment has function scope. Keep potential shared writes
         // from global/nonlocal declarations, including those in nested code.
-        let mut shared = RemoveSharedBindings(&mut locals);
-        for stmt in body {
-            shared.visit_stmt(stmt);
-        }
+        visit_scope_declarations(body, |names| {
+            for name in names {
+                locals.remove(name.as_str());
+            }
+        });
         self.module_import_aliases.retain(|name, targets| {
             if !locals.contains(name) {
                 return true;

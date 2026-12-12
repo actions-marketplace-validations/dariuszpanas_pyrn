@@ -10,9 +10,12 @@
 
 1. **[Zero-Checkout Symbol-Level Python TIA](https://dariuszpanas.github.io/pyrn/tia.html) (`crates/pyrn-core`)**:
    - Pure-Rust Python AST parsing (`ruff_python_parser 0.0.23` + `rayon`) with symbol-level diffs (`def`/`class` granularity), fixture-scoped `conftest.py` resolution, Django settings/migration/template rules, and fail-closed `FullVerified` fallback (`UnknownPathPolicy::Full`).
+   - Unreleased tracks [scope declarations](https://dariuszpanas.github.io/pyrn/caching.html#reflective-namespaces-and-generic-declarations) in imported modules. Removing the binding for a nested `nonlocal` makes Verify rerun the importer so pytest can report the error.
    - Compiles cleanly with **`--no-default-features`** (zero subprocesses, zero SQLite/C FFI, zero filesystem walking) so host tools and CI services can [embed `pyrn-core`](https://dariuszpanas.github.io/pyrn/embedding.html) directly over in-memory or virtual repository trees via `TreeSource` and `plan_python_tests`.
 2. **[Role-Segregated BLAKE3 Content-Addressed Test Cache](https://dariuszpanas.github.io/pyrn/caching.html) (`CasTestCache`)**:
-   - In Unreleased, strict Verify can preserve an empty package metadata lookup after a file edit even when Python and pytest scan the same directory. This requires verified stock scans on Linux with CPython 3.12.15 and pytest 9.1.1. File readers still rerun.
+   - In Unreleased, strict Verify can keep a result after an unrelated file edit when a test only checked for package metadata. This also works alongside verified Python and pytest scans on Linux with CPython 3.12.15 and pytest 9.1.1.
+   - On CPython 3.12, the Unreleased worker recognizes [resolved classes in Pydantic v1’s annotation loop](https://dariuszpanas.github.io/pyrn/caching.html). Verify also checks which compatibility wrapper the module defined. A test that evaluates a forward reference still runs. An independent test in the same file can stay cached.
+   - Unreleased also tracks checkout directories scanned by external pytest hooks. A plugin that reads file sizes from directory entries can affect every test on its worker.
    - Multi-process ACID SQLite WAL cache keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`), incorporating static and dynamic `os.environ` reads (`DJANGO_*` allowlist + runtime proxy) and PEP 669 `sys.monitoring` + PEP 578 audit traces.
    - Strictly segregated by `SlotRole::{Agent, Verify}`: failed, skipped, errored, or tainted tests are never cached, interactive `agent` entries never bleed into clean `verify` runs, and cached entries/hits (`tests_cached`) are counted per static AST base nodeid (a parametrized test function counts as `1` hit rather than `N` expanded pytest items).
 3. **[Isolated Warm Execution Engine & SQLite Template Cloning](https://dariuszpanas.github.io/pyrn/execution-engine.html) (`crates/pyrn-runner`)**:
@@ -30,11 +33,14 @@ It also reports separate Linux measurements.
 In [three fresh-cache comparisons on 12 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#collection-order-on-12-linux-cores),
 the Unreleased build reused 1,408–1,477 of 5,222 FastAPI cases on the first warm run,
 up from 763–854. Pydantic reused fewer cases on average. All outcomes matched
-pytest-xdist. Neither suite showed a consistent speedup.
+pytest-xdist. Neither suite showed a consistent speedup. To see how often the
+same tests hit the cache, compare [FastAPI signature reuse across runs](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-signature-reuse-across-runs).
 
 [Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
-can separate small files during collection when importing a schema or registering
-a handler may trigger reflection. Check both elapsed time and reuse on your suite.
+can separate small files during collection when defining a model or registering
+a handler may trigger reflection. For example, a class that inherits from an
+imported project base may evaluate `items: list["Item"]` as soon as pytest
+loads the module. Check both elapsed time and reuse on your suite.
 By default, Pyrn also keeps a file on one worker when it registers a module fixture
 through an alias of `pytest.register_fixture`, so setup and teardown run once.
 
@@ -83,7 +89,9 @@ collection, worker count, and result reuse. [Check pytest plugin compatibility](
 
 For FastAPI and Typer projects, distinguish a [broad impact plan](https://dariuszpanas.github.io/pyrn/tia.html#when-a-shared-import-selects-most-of-the-suite)
 from [tests sharing one worker](https://dariuszpanas.github.io/pyrn/execution-engine.html#application-imports-in-package-conftests).
-The guides mark features that require an Unreleased build. Review the
+With the Unreleased build, Verify can [reuse tests that inspect bound Python methods](https://dariuszpanas.github.io/pyrn/caching.html)
+when CPython 3.12 reads resolved annotations. An edit to the method source invalidates those results.
+Review the
 [trace export guidance](https://dariuszpanas.github.io/pyrn/tia.html#sharing-traces)
 before sharing a run report.
 

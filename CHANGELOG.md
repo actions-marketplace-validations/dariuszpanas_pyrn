@@ -35,7 +35,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
 - **Strict cache keys** can preserve independent results for literal class attribute
   reads and simple exports alongside a dictionary of functions. Source readers and
-  eager calls still depend on the observed code.
+  eager calls still depend on the observed code. Editing a definition that contains
+  `global` or `nonlocal` invalidates importers so pytest can report a scope error
+  during collection. [Scope declarations](https://github.com/dariuszpanas/pyrn/issues/444)
   [Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
   · [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
 - **Verify CAS** does less work when loading and storing dependency traces.
@@ -45,8 +47,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
 - **Strict Verify scheduling** separates small test files that may trigger reflection
-  during collection from other small files before the first run. Later runs use
-  observations saved with the local timings. The usual cache checks still apply.
+  during collection from other small files before the first run. This includes
+  modules that define a class with union or generic fields on a base imported
+  from the project. Later runs use observations saved with the local timings.
+  The usual cache checks still apply.
   [Pydantic collection](https://github.com/dariuszpanas/pyrn/issues/312) ·
   [FastAPI signatures](https://github.com/dariuszpanas/pyrn/issues/317)
 - **Test impact analysis** tracks individual files when a nested directory helper is used
@@ -62,6 +66,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- **Verify cache** now tracks checkout directories that external pytest hooks scan
+  during startup or collection. A change to a file's size could previously leave a
+  cached pass in place when the plugin read the size from a directory entry.
+  [Plugin directory reads](https://github.com/dariuszpanas/pyrn/issues/442)
 - **Heavy-file sharding** keeps a module together by default when it registers a
   module fixture through an alias of `pytest.register_fixture`. Previously, setup
   and teardown could run once per shard.
@@ -98,8 +106,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
 - **Empty metadata lookups** can keep their cached results after a content edit inside
   a verified directory, even when stock Python and pytest also scan it during collection
-  on Linux with CPython 3.12.15 and pytest 9.1.1. Membership changes and direct reads
-  still invalidate their consumers.
+  on Linux with CPython 3.12.15 and pytest 9.1.1. An independent test can also keep
+  its result when another test in the file evaluates an annotation and both verify
+  the same lookup. The test with the reflection warning always runs. Membership
+  changes and direct reads still invalidate their consumers.
   [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
 - **Verify metadata lookups** can reuse passing results when a test replaces a declared
   output at the checkout root. This requires a verified absence of distribution metadata
@@ -167,9 +177,19 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   and dataclass field reads on CPython 3.12. Use resolved signature reads when stock pytest-timeout
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
   with resolved annotations in a single-threaded worker or during collection with observed Trio waits.
+  Verify also checks bound Python methods and class methods, including partials that supply one
+  positional argument. It tracks the method source and checks annotations even on parameters
+  omitted from the resulting signature.
+  See [how often FastAPI reused the same tests](docs/benchmarks.md#fastapi-signature-reuse-across-runs).
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
   Signature checks also skip cache reuse for custom function dictionaries without
   invoking their `items()` methods.
+  A three-argument call to an imported `typing._eval_type` can reuse results for an
+  already resolved class. Verify checks the imported name and the module binding on
+  every call. [Pydantic annotation evaluation](https://github.com/dariuszpanas/pyrn/issues/312)
+  When a version check defines a wrapper for `typing.get_type_hints`, Verify can
+  preserve unrelated results after confirming the binding at module return.
+  Calling the wrapper or assigning the evaluator directly still requires execution.
   Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
   the taint when the worker observes a registered garbage collection callback. The
   reflection policy starts a fresh runtime cache partition so earlier passes are verified again.

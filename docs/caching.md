@@ -102,6 +102,15 @@ selected tests execute without result reuse.
     and interrupted scans keep the broader dependency. A scan alone never establishes
     an empty distribution lookup.
 
+    Suppose two tests in a module both look for a distribution under the same
+    directory. One test also evaluates a forward reference. If the worker records
+    a reflection warning at that evaluation, the test always runs. The other test
+    can still hit after a content edit. Verify requires a matching inventory on
+    each warned case, the executed symbol and its evaluation site in the current
+    source. A parameter variant cannot supply missing evidence for another variant.
+    Ordinary listings, file reads, static dependencies and unresolved fixture
+    cleanup still affect the shared cache key.
+
     A worker can reuse an empty distribution lookup while another test replaces a declared
     root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
     tracing on CPython 3.12.15. The worker must observe the standard library build and reuse
@@ -266,6 +275,13 @@ impact analysis still selects the affected files for verification.
 [Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
 · [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
 
+Python checks `global` and `nonlocal` declarations when it compiles the entire module.
+Removing the enclosing binding of a nested `nonlocal` can therefore break an import
+even when the test never calls the function. In Unreleased, the module preamble
+includes the top-level function or class containing the declaration. Editing that
+definition makes Verify check the import again. Other plain definitions can still
+be tracked separately. [Issue #444](https://github.com/dariuszpanas/pyrn/issues/444)
+
 A constant lookup of a known binding, such as `globals()["helper"]()` or
 `globals().get("helper")()`, contributes an ordinary symbol reference. This tracks local and
 imported helpers while preserving precision for unrelated symbols. Constant `locals()` and
@@ -365,12 +381,19 @@ tracing.
     again, an unobserved thread, or a changed monitoring callback retains the reflection
     taint. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 
-    The reviewed CPython 3.12 path also verifies an exact `functools.partial` with one
-    bound immutable positional argument and resolved annotations. The trace records the
-    underlying function's source dependency. During collection, the same check can
-    use observed Trio waits. The partial must keep the same binding through signature
-    return. Garbage collection during the check or custom signal handlers keep the
-    call reflective.
+    On the reviewed CPython 3.12 build, a dependency such as `method = service.read`
+    can also qualify when a framework calls `inspect.signature(method, eval_str=True)`.
+    Verify checks the underlying Python function without looking up the method a second
+    time on the instance. It also handles bound class methods and an exact
+    `functools.partial` that supplies one immutable positional argument to a function
+    or bound method. Annotations must already be resolved, even on the receiver and
+    any argument omitted from the returned signature.
+
+    The trace retains the underlying function's source. Verify checks a method's binding
+    through signature return in a single-threaded worker or during collection with
+    observed Trio waits. A changed helper, garbage collection during the method check,
+    or a custom signal handler keeps the call reflective.
+
     Signatures with a custom tuple subclass for positional defaults or a `dict` subclass
     for the function's `__dict__` retain the reflection taint. The worker avoids calling
     a custom `items()` method while checking for signature overrides.
@@ -388,6 +411,20 @@ tracing.
     dependencies. Forward references, aliases that require evaluation, and calls with
     missing evidence keep the ordinary reflection taint.
     [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
+
+    This includes the three-argument form used by Pydantic v1 after
+    `from typing import _eval_type`. For `value = _eval_type(value, base_globals, None)`,
+    both the imported name and `typing._eval_type` must still refer to the reviewed
+    evaluator with its original defaults. A forward reference in the same loop still
+    requires execution. [Issue #312](https://github.com/dariuszpanas/pyrn/issues/312)
+
+    Some compatibility modules assign `get_type_hints` to another name on older
+    Python versions and define a wrapper under that name on newer versions. A
+    single-threaded CPython 3.12 worker can verify a simple `sys.version_info`
+    branch by observing the definition and checking the bound function when the
+    module finishes importing. All cases must have matching evidence for the
+    current source. Executing the assignment, calling the wrapper, reloading
+    the module or losing coverage keeps the affected test out of the cache.
 
     The resolved class can use a metaclass with native lookup and the standard
     `__class__` descriptor. Custom lookup keeps the reflection taint.
@@ -527,10 +564,18 @@ When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and 
   test on the worker, since they can affect the state shared by those tests.
   If startup tried to read an absent optional file, pyrn checks that the file is still absent
   before reusing those results. A daemon reloads its workers when such a file appears.
-- **External pytest collection hooks** can retain data in plugin state across work units.
-  When pyrn observes a hook open a checkout file, it keeps the dependency for later tests
-  on the same worker. A warm daemon retires that worker after the request so the next run
-  cannot reuse an outdated copy of the hook's state.
+- **External pytest hooks** can retain data in plugin state across work units.
+  When pyrn observes a startup or collection hook open a checkout file or scan a
+  checkout directory, it keeps the dependency for later tests on the same worker.
+  For example, a plugin can use `os.scandir("data")` to save a file's size in
+  `pytestconfig`. Editing that file can invalidate the result even if the directory
+  still contains the same names. An ambiguous scan such as `tests/../data` prevents
+  reuse. A warm daemon retires workers that retain these scans before the next request.
+  On CPython 3.12.15, pyrn distinguishes Pluggy's standard entry point discovery from
+  a hook's own scan of the checkout root. The environment fingerprint includes root
+  distribution names and their `entry_points.txt` files, including Git-ignored metadata.
+  The first run after upgrading rebuilds cache entries that could lack this evidence.
+  [Plugin directory reads](https://github.com/dariuszpanas/pyrn/issues/442)
 - **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
 - **Stat-cached parallel directory walks**: On Unix, `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror, 2-second `mtime`/`ctime` recency guards, and `size`, `mtime_ns`, `ctime_ns`, `dev`, `ino` verification). On Windows, `env_fp` uses parallel reusable-buffer BLAKE3 content hashing. The metadata available to Rust exposes file creation time, so the fingerprint reads file contents to detect in-place edits.
 - **Fail-closed diagnostics**: Unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
