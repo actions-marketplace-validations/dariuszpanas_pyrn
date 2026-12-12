@@ -691,12 +691,51 @@ impl Drop for LiveWorker {
     }
 }
 
+#[cfg(unix)]
+fn worker_group_id(pid: u32) -> Option<rustix::process::Pid> {
+    // Only a dedicated worker group is a valid target. Zero and one have
+    // special signal semantics, and a large unsigned PID must not wrap.
+    rustix::process::Pid::from_raw(i32::try_from(pid).ok()?).filter(|p| !p.is_init())
+}
+
+#[cfg(unix)]
+fn stop_worker_group(pid: u32) {
+    // The worker starts with process_group(0). Some versions of the kill
+    // utility silently parse a negative ID as an option.
+    if let Some(group) = worker_group_id(pid) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+}
+
+/// A launcher can exit while its Python worker is still completing Hello.
+/// Leave the launcher waitable so the group ID stays reserved through handoff
+/// and any startup cleanup. Only the child handle identifies the spawned group.
+fn worker_startup_exit(child: &mut Child) -> std::io::Result<Option<String>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(pid) = child.id().and_then(worker_group_id) {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let status = waitid(WaitId::Pid(pid), options)?;
+        return Ok(status.map(|s| {
+            if let Some(code) = s.exit_status() {
+                format!("exit status: {code}")
+            } else if let Some(signal) = s.terminating_signal() {
+                format!("signal: {signal}")
+            } else {
+                format!("{s:?}")
+            }
+        }));
+    }
+    child.try_wait().map(|status| status.map(|s| s.to_string()))
+}
+
 /// Best-effort synchronous process-tree cleanup used by `Drop` when a worker handle is discarded
 /// before normal exit (e.g. abrupt task/future cancellation). Zero-overhead no-op once reaped.
 fn kill_process_tree_best_effort(pid: u32, child: &mut Child) {
     let Some(live_pid) = child.id() else {
         return;
     };
+    #[cfg(windows)]
     if child.try_wait().ok().flatten().is_some() {
         return;
     }
@@ -713,15 +752,8 @@ fn kill_process_tree_best_effort(pid: u32, child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &format!("-{target_pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    #[cfg(unix)]
+    stop_worker_group(target_pid);
 }
 
 /// Context needed to spawn or respawn a worker process.
@@ -1124,9 +1156,9 @@ impl LaunchedProcess {
         }
     }
 
-    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+    fn startup_exit(&mut self) -> std::io::Result<Option<String>> {
         match self.child.as_mut() {
-            Some(c) => c.try_wait(),
+            Some(c) => worker_startup_exit(c),
             None => Ok(None),
         }
     }
@@ -1400,7 +1432,7 @@ pub async fn spawn_worker_pool(
             if pending.contains_key(&launched[idx].worker_id) {
                 continue;
             }
-            if let Ok(Some(status)) = launched[idx].proc.try_wait() {
+            if let Ok(Some(status)) = launched[idx].proc.startup_exit() {
                 let failed_wid = launched[idx].worker_id.clone();
                 // Drain any in-flight handshake briefly in case Hello arrived just before exit.
                 if !handshakes.is_empty()
@@ -1508,7 +1540,7 @@ async fn accept_matching_worker(
             () = tokio::time::sleep(poll_slice) => {}
         }
 
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = worker_startup_exit(child) {
             if !handshakes.is_empty()
                 && let Ok(Some(Ok(Some(hello)))) =
                     tokio::time::timeout(Duration::from_millis(50), handshakes.join_next()).await
@@ -1550,25 +1582,13 @@ pub async fn kill_process_tree(pid: u32, child: &mut Child) {
     }
     #[cfg(not(windows))]
     {
-        let mut pgids = Vec::new();
-        if let Some(child_pid) = child.id()
-            && child_pid != 0
-        {
-            pgids.push(child_pid);
+        // A Python worker can report a PID distinct from the group leader.
+        // Never signal a reported or already reaped PID as a group.
+        #[cfg(unix)]
+        if let Some(group) = child.id() {
+            stop_worker_group(group);
         }
-        if pid != 0 && !pgids.contains(&pid) {
-            pgids.push(pid);
-        }
-        for pgid in pgids {
-            let target = format!("-{pgid}");
-            let _ = Command::new("kill")
-                .args(["-9", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
+        let _ = pid;
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -3589,9 +3609,9 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
             break;
         }
 
-        let mut failed_info: Option<(String, std::process::ExitStatus)> = None;
+        let mut failed_info: Option<(String, String)> = None;
         for lw in booting.values_mut() {
-            if let Ok(Some(status)) = lw.proc.try_wait() {
+            if let Ok(Some(status)) = lw.proc.startup_exit() {
                 failed_info = Some((lw.worker_id.clone(), status));
                 break;
             }
@@ -5455,6 +5475,9 @@ pub(crate) async fn apply_coverage_reports(
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
+
+#[cfg(all(test, unix))]
+mod worker_group_tests;
 
 #[cfg(test)]
 mod tests {

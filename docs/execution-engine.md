@@ -180,6 +180,22 @@ the hermetic queue without SQLite work.
 Failed-first scheduling, worker compatibility and warm module affinity still take
 priority. Workers can take other compatible work as the queues empty.
 
+Suppose a worker handling reflection has finished its preferred work. It
+can help with either a partially cached file or one with no cached cases.
+Within the first 32 queued units, the worker can take an unfiltered
+unit that needs no additional subdirectory hooks.
+This gives another worker a chance to run the remaining cases in the
+partially cached file. After one such choice, the scheduler limits further
+delays to a worker's share of the visible jobs. For example, with four
+workers and 32 jobs in view, at most eight jobs can go ahead of the same
+file for this reason. The limit drops as the queue shrinks. If the file
+alone exceeds a worker's share of the estimated time, it goes next.
+
+This matters because all the tests in a file share part of their cache
+key. A directory listing inherited from an earlier import can change that
+key on the next run even for a test that was cached this time. All
+dependencies observed during execution still apply.
+
 An independent test that inherited a reflection warning still has to run again and
 produce a clean trace before it can be reused. The scheduling history provides no
 evidence for cache eligibility.
@@ -324,7 +340,7 @@ Passing `--cov-sysmon`, bare `--cov`, or any `--cov-*` flag enables CPython 3.12
 
 - **Hard watchdogs & fast `-x`/`--maxfail` cancellation**: Workers emit `WorkerEvent::TestStart` before every test. The Rust supervisor enforces `--test-timeout` (default `60` s, clamped `>= 1` s) while a test is active, and `2 * test_timeout` seconds during unit collection (no hardcoded 45 s floor). Once `-x` or `--maxfail` is tripped, in-flight sibling workers are canceled immediately.
 - **Process-tree termination, batch bisection & requeue**: On timeout, segfault, `os._exit(...)`, or unexpected EOF:
-  1. The supervisor terminates the entire worker process tree (`taskkill /F /T /PID` on Windows; process-group `kill -9 -<pgid>` + `wait()` on POSIX, zero `unsafe`).
+  1. The supervisor stops the worker and waits for it to exit. Windows uses `taskkill /F /T /PID`. On Unix, each worker starts in a dedicated process group. In Unreleased, the supervisor signals that group directly through `rustix`, including during interruption and failed pool startup. This reaches subprocesses that remain in the group. A subprocess that starts a separate session can outlive the worker.
   2. If the crash or timeout occurred during a multi-file batch before `unit_collected`, the supervisor bisects and requeues remaining files so sibling tests still execute while attributing the crashing file in `collection_errors`; otherwise, only the active test is recorded as `timed_out` or `crashed` (with the last 2 KiB of captured `stderr`).
   3. All remaining unexecuted `collected_nodeids` from that unit are pushed to the front of the queue as a `recover-NNNN` unit with `explicit_nodeids`.
   4. The slot respawns a clean worker (using a fresh `.coverage.<worker_id>.g<restarts>` shard when coverage is active) up to `MAX_RESTARTS_PER_SLOT = 16`, guaranteeing termination instead of infinite crash loops.

@@ -60,6 +60,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   requires verified direct values for every variant and a live check for
   distribution metadata. Fixture grouping and teardown checks still apply.
   [Direct pytest parameters](https://github.com/dariuszpanas/pyrn/issues/452)
+- **Parallel Verify** can keep partially cached files away from workers
+  that collect tests with reflection. This reduces the chance that a
+  shared import changes the cache key for tests that already passed.
+  [Pydantic reuse](https://github.com/dariuszpanas/pyrn/issues/312)
 - **Cold Verify runs** can start a whole file earlier when multiple tests
   use a helper that launches a subprocess. This applies to parallel strict
   Verify with symbol tracing before timings are available. Fixture and worker
@@ -78,6 +82,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- **Verify cache keys** now account for removed parameter variants when
+  you rerun a whole file. A partial run keeps the observations for cached
+  siblings. The default lookup still includes dependencies from cases
+  known only to the shared cache.
+  [Trace merging](https://github.com/dariuszpanas/pyrn/issues/455)
 - **Verify cache** now tracks checkout directories that external pytest hooks scan
   during startup or collection. A change to a file's size could previously leave a
   cached pass in place when the plugin read the size from a directory entry.
@@ -86,6 +95,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   module fixture through an alias of `pytest.register_fixture`. Previously, setup
   and teardown could run once per shard.
   [Fixture registration aliases](https://github.com/dariuszpanas/pyrn/issues/438)
+- **Unix worker cleanup** now signals the worker's process group directly.
+  On some Linux hosts, interrupting a run or failing to start a worker
+  pool could leave subprocesses running.
+  [Worker group cleanup](https://github.com/dariuszpanas/pyrn/issues/456)
 - **Windows uv self-update** keeps the installed executable in place when `uv` is missing
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)

@@ -13,12 +13,14 @@
    - Unreleased tracks [scope declarations](https://dariuszpanas.github.io/pyrn/caching.html#reflective-namespaces-and-generic-declarations) in imported modules. Removing the binding for a nested `nonlocal` makes Verify rerun the importer so pytest can report the error.
    - Compiles cleanly with **`--no-default-features`** (zero subprocesses, zero SQLite/C FFI, zero filesystem walking) so host tools and CI services can [embed `pyrn-core`](https://dariuszpanas.github.io/pyrn/embedding.html) directly over in-memory or virtual repository trees via `TreeSource` and `plan_python_tests`.
 2. **[Role-Segregated BLAKE3 Content-Addressed Test Cache](https://dariuszpanas.github.io/pyrn/caching.html) (`CasTestCache`)**:
+   - In Unreleased, removing a pytest parameter and rerunning its file can give a cache hit on the next unchanged run. See [how Verify merges parameter traces](https://dariuszpanas.github.io/pyrn/caching.html#when-a-parameter-disappears).
    - In Unreleased, strict Verify can keep a result after an unrelated file edit when a test only checked for package metadata. This also works alongside verified Python and pytest scans on Linux with CPython 3.12.15 and pytest 9.1.1.
    - On CPython 3.12, the Unreleased worker recognizes [resolved classes in Pydantic v1’s annotation loop](https://dariuszpanas.github.io/pyrn/caching.html). Verify also checks which compatibility wrapper the module defined. A test that evaluates a forward reference still runs. An independent test in the same file can stay cached.
    - Unreleased also tracks checkout directories scanned by external pytest hooks. A plugin that reads file sizes from directory entries can affect every test on its worker.
    - Multi-process ACID SQLite WAL cache keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`), incorporating static and dynamic `os.environ` reads (`DJANGO_*` allowlist + runtime proxy) and PEP 669 `sys.monitoring` + PEP 578 audit traces.
    - Strictly segregated by `SlotRole::{Agent, Verify}`: failed, skipped, errored, or tainted tests are never cached, interactive `agent` entries never bleed into clean `verify` runs, and cached entries/hits (`tests_cached`) are counted per static AST base nodeid (a parametrized test function counts as `1` hit rather than `N` expanded pytest items).
 3. **[Isolated Warm Execution Engine & SQLite Template Cloning](https://dariuszpanas.github.io/pyrn/execution-engine.html) (`crates/pyrn-runner`)**:
+   - In Unreleased, interrupting a run on Unix stops subprocesses that remain in the [worker's process group](https://dariuszpanas.github.io/pyrn/execution-engine.html#watchdogs-crash-isolation-and-multi-fault-flake-reruns), even on systems where the external `kill` command misreads a group ID.
    - Affinity-partitioned persistent worker pool (`--daemon`) and cold pool with short isolated sandboxes (preventing Windows `MAX_PATH` failures), `:memory:` `sqlite3.backup()` + file-backed SQLite migration template cloning, automatic crash/timeout worker respawn + remaining-item requeue, `--reruns` flake detection (`ExecVerdict::Flaky`), and built-in `--cov-sysmon` (`COVERAGE_CORE=sysmon`).
    - **[Container- & SMT-aware `-w auto`](https://dariuszpanas.github.io/pyrn/resource-budgeting.html)** uses physical CPU counts, CPU quotas, cpusets, and memory limits to select a worker budget.
 4. **Zero-Dependency Python Platform Wheel (`src/pyrn/` + `scripts/native_wheel.py`)**:
@@ -41,8 +43,10 @@ can separate small files during collection when defining a model or registering
 a handler may trigger reflection. For example, a class that inherits from an
 imported project base may evaluate `items: list["Item"]` as soon as pytest
 loads the module. If one file in a batch triggers reflection, later runs can
-collect it separately once pytest identifies the source. Check both elapsed
-time and reuse on your suite.
+collect it separately once pytest identifies the source. Workers handling
+those files also prefer to take work with no cached cases when helping
+other workers. This can preserve hits in partially cached files. Check
+both elapsed time and reuse on your suite.
 
 Before it has timings, parallel strict Verify with symbol tracing can also
 start a file earlier when several tests use the same subprocess helper.
