@@ -113,7 +113,36 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 | `smart_fixture_scoped` (default under `strict`) | Top-level imports (`conftest_top_import`) and `pytest_plugins` (`conftest_plugin`, including annotated assignments and sibling helpers) apply to all subtree tests. Fixture providers (proven `@pytest.fixture`, `@pytest_asyncio.fixture`, and `@pytest_trio.fixture` decorators, including module/member import aliases) are indexed across all parsed Python files and scoped per test file by walking ancestor `conftest.py` files plus transitive `pytest_plugins` and static/`conftest.py` re-export imports (honoring `@pytest.mark.usefixtures` and aliased `from pytest import mark; @mark.*`, renamed fixtures, submodule re-exports, dynamically traced `fixtures`/`markers`, and fixed-point transitive fixture expansion alongside DB-conditional `autouse=True` seeding). Non-literal `autouse=...` expressions, `*args`, and `**kwargs` in `@pytest.fixture(...)` fail closed (`autouse = true`). Local imports inside non-autouse fixtures apply only to tests requesting that fixture (`fixture_dep`). Local imports inside DB-conditional autouse fixtures (detected by a proven negative/absence `django_db`/`transactional_db` guard on `request` with a pure early `return` and zero preceding imports or side effects, or listed in `pure_autouse_guards`) and pure attribute-reset cache clearers (`try: import mod; mod._x = None except ...: pass`) do not fan out globally. |
 | `strict_all_imports` (forced under `transitive` and `full`) | Every import anywhere in `conftest.py`—including local imports inside fixtures—fans out to every test in its subtree. |
 
+### When a shared import selects most of the suite
+
+A package `conftest.py` may import an application that registers routes or CLI commands.
+If a handler reads a path supplied at runtime, the static plan may include every test that
+can reach the handler. Check `impact.dynamic_import_sources` in `pyrn plan --json` and the
+`dynamic_asset_exec_suspect` reasons to see which modules account for the selection.
+
+Run all tests on the baseline using Python 3.12 or later. Keep the trace outside the
+checkout. After editing a file, supply that trace to the plan.
+
+```sh
+pyrn run --trace-granularity symbol --trace-out ../baseline.json
+pyrn plan --base HEAD --tier strict --trace-in ../baseline.json
+```
+
+A passing, fully traced test file can use observed reads to narrow the selection. An edit
+to a file the application reads during startup can still affect the whole suite. Incomplete
+coverage, unobserved child processes and other runtime side effects can also keep the
+plan broad. Refresh the baseline when inputs such as environment variables or the set of
+installed plugins change.
+
+`pyrn plan` needs an explicit trace. For repeated runs, `pyrn run --cache` loads saved
+traces automatically. Exempting a whole package skips speculative checks for future
+modules under that package too. Prefer tracing when the package contains real readers.
+
 ## Django semantic rules
+
+The fixture names `admin_user`, `db` and `live_server` alone do not identify a Django project.
+Once Pyrn detects Django, those fixtures still connect tests to models and migrations, and
+`admin_user` also connects them to admin registrations.
 
 Django wires models, migrations, admin registrations, URLconfs, templates, settings, and management commands through app registries rather than direct Python imports. When Django usage is detected in the repository (via `django`/`pytest_django`/`rest_framework` imports, `@pytest.mark.django_db` or `pytest-django` fixtures, `manage.py`, or `DJANGO_SETTINGS_MODULE`, accelerated by a parallel ASCII byte pre-filter on `base_tree`), `pyrn-core` wires category consumers through `O(T + M)` internal virtual hub nodes (`__pyrn_django_hub__:*`) rather than materializing `O(T * M)` pairwise edges—preserving exact zero-hop `direct_dep:` / `transitive_dep:` reasons and hub-free `transitive_deps` / `pyrn.test-key.v3` closures without repository-specific configuration (while skipping Helm chart templates such as `Chart.yaml` siblings or `charts/.../templates/*.yaml`/`*.tpl`):
 
@@ -141,6 +170,29 @@ Many Python repositories read non-Python files at the repository root or in pack
 1. **Static asset and path references (`repo_asset_literal` / `repo_asset_dir_prefix`)**: `InMemoryTree` hashes all non-ignored and Git-tracked (`git add -f`) repository files (`pyrn.blob.raw.v1`), including root-level data files, flat package assets, non-ignored `.tmp` fixtures, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., via 64 KiB streaming BLAKE3 without holding raw bytes in RAM), while excluding `.git` directories as well as Git worktree and submodule `.git` gitlink files (`should_index_file`). `pyrn-core` links files referenced in `open(...)`, `Path(...)`, `Path / "file"`, extensionless `importlib.resources.files(...) / "TAG"` and `pkgutil.get_data(...)`, `ctypes`/`cffi` loaders (`CDLL`, `LoadLibrary`, `dlopen`), Flask/Jinja2 `template_folder` + top-level `templates/`/`static/` + `{% extends %}`/`{% include %}`/`{% import %}`/`{% from %}` template chains, config/template loaders (normalizing `..` segments, preserving filename punctuation in explicit IO calls, and retaining all plausible root/ancestor/suffix matches), and watched directory literals directly to the modules and tests that read them.
 2. **Dynamic PEP 578 runtime reads (`dynamic_trace_asset`)**: When `--trace` / `--trace-out` / `--cache` is active, `sys.addaudithook` records every repo-relative file opened for reading (`read_assets`, including import/collection-time reads and compiled templates like Jinja2 `.html` recorded via `executed_py_files`) and every directory listed via `os.listdir` / `os.scandir` (`listed_dirs`, retaining `"."` repo-root directory watchers). Passing that trace via `--trace-in` (or auto-persisted cache traces) attaches `dynamic_trace_asset` edges so editing or deleting a read data file selects the exact reading test(s) rather than escalating to `full_verified` or skipping referenced `.md`/`.txt` files.
 
+### Reading one file with a local path helper
+
+In this example, editing `docs/guide.md` selects the test and changes its cache key.
+Editing `docs/other.md` alone leaves both unchanged.
+
+```python
+from pathlib import Path
+
+def test_guide():
+    def docs():
+        return Path("docs")
+    assert (docs() / "guide.md").read_text()
+```
+
+Pyrn recognizes this pattern when a plain, zero-argument function begins with a nested
+helper that returns a literal directory. Each remaining statement must directly read a
+literal child with `read_text()` or `read_bytes()`. Listing the directory, passing the
+helper to another function or building a filename dynamically keeps the directory
+dependency. Other reads of the same directory also keep their own dependencies.
+
+Module-level helpers may have callers in other files. To keep a shared helper precise,
+put the complete read inside it, for example `return (Path("docs") / "guide.md").read_text()`.
+
 ## Dynamic tracing (PEP 669 + PEP 578 + `os.environ` proxy)
 
 Static AST analysis can be enriched with runtime execution traces (`--trace`, `--trace-in`, `--trace-out`, or auto-collected during `--cache`). Passing `--trace-out <PATH>` automatically enables `--trace`, records the active Python `major.minor.micro` version (resolved zero-subprocess via `pyvenv.cfg` / cached probe), prunes deleted or renamed tests, and merges previously loaded `--trace-in` (or cached) entries with newly executed traces so incremental and 100%-cached runs always write a clean, complete trace snapshot. Both the embedded worker (`pyrn_worker.py`) and the standalone pytest plugin (`pytest_pyrn_trace.py`) use zero-monkeypatch CPython hooks:
@@ -152,17 +204,38 @@ Static AST analysis can be enriched with runtime execution traces (`--trace`, `-
 2. **PEP 578 `sys.addaudithook`** (captured across test execution, boot/collection, and imported non-test modules cached in `sys.modules` in both `pyrn_worker.py` and `pytest_pyrn_trace.py`):
    - Observes `open` (read modes only, ignoring `.pyc`) -> `read_assets` (emitting `dynamic:symlink_read` for repo-interior and out-of-repo symlinks and `dynamic:external_file_read` for non-benign external paths including `<venv>/src/`).
    - Observes `os.listdir` and `os.scandir` -> `listed_dirs` (also subscribes `dir_watchers`, including `"."`, for newly created files).
-   - Observes `subprocess.Popen` -> records `dynamic:subprocess.Popen` taint plus any repo-relative file arguments as `read_assets`.
+   - Records `dynamic:subprocess.Popen` when a test or its collection code launches a child.
+     The tracer omits command arguments, including inline scripts. Files opened by the
+     traced Python process still appear in `read_assets`. Child reads are unknown, so
+     the test stays out of the result cache and TIA selects its file for any change
+     that survives `tia_exclude`. Earlier trace snapshots can contain command arguments.
+     Use a fresh cache and omit `--trace-in` when regenerating those snapshots.
    - Observes `socket.connect` -> records `dynamic:socket.connect` taint (exempting CPython stdlib `socketpair` / `_fallback_socketpair` / `_make_self_pipe` loopback setup used by Windows `asyncio`).
 - **In-place `os.environ` / `os.environb` read proxy (`DynamicTraceFile` schema v2)**:
    - Wraps `type(os.environ).__getitem__`, `__iter__`, and `copy` in place without replacing `os.environ` or `os.environb`, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.
    - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, `k in os.environ`, and POSIX `os.environb` / `os.getenvb` as a sorted set of variable **names** only (`env_vars_read: ["FOO", "BAR"]`, including missing `KeyError` lookups, canonicalizing Windows keys and `env_allowlist_prefixes` case-insensitively, factoring per-file shared reads into `DynamicTraceFile::file_shared`, and **never** writing raw environment secret values to `--trace-out` or `dynamic_traces.json`; current `SET:<val>` vs `UNSET` state is hashed in memory during cache-key construction). Emits fail-closed `dynamic:environ_iter` / `dynamic:environ_bytes` taints on bulk iteration/copy or non-UTF-8 byte keys while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
 
-Standalone pytest plugin flags (`crates/pyrn-runner/python/pytest_pyrn_trace.py`):
+### Sharing traces
+
+By default, trace records include the names of environment variables a test reads, even
+when the variable is unset. To omit those names from both exported files, use the
+unreleased `--redact-trace-env` option.
+
+```sh
+pyrn run --trace-out trace.json --json-out report.json --redact-trace-env
+```
+
+The option also covers records merged from previous traces. Each affected record carries
+`dynamic:redacted_env_v1` so a later `--trace-in` run executes that test when selected.
+The local and shared cache snapshots still retain the names needed for invalidation.
+Review filenames, test IDs, failure messages, and captured output separately before sharing.
+
+### Standalone pytest plugin
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `--pyrn-trace-out <PATH>` | unset | Enable tracing and write `DynamicTraceFile` JSON to `PATH`. |
+| `--pyrn-redact-trace-env` | `false` | **Unreleased.** Omit environment variable names from the standalone trace and mark affected tests for execution on replay. |
 | `--pyrn-granularity <file\|test>` | `file` | Restart `sys.monitoring` once per test file or once per test item. |
 | `--pyrn-trace-symbols` | `false` | Record `rel_path::qualname` entries in `executed_symbols`. |
 | `--pyrn-no-audit` | `false` | Disable PEP 578 `sys.addaudithook`. |

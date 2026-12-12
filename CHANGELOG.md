@@ -10,18 +10,31 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- **Trace exports** can omit environment dependency names with `--redact-trace-env`.
+  Replaying an affected record requires a fresh test run. The private cache continues
+  to track environment dependencies.
+  [Environment name redaction](https://github.com/dariuszpanas/pyrn/issues/420)
 - **Verify cache outputs** can preserve independent results when the bytes of a declared
   Git-ignored text output change. The setting is opt-in and applies to cold Verify result caching.
   [Generated asset investigation](https://github.com/dariuszpanas/pyrn/issues/344)
+- [`[runner].non_fixture_imports`](https://github.com/dariuszpanas/pyrn/issues/413) lets
+  independent files run on separate workers when a package `conftest.py` imports an external
+  name you have verified is not a fixture.
 
 ### Changed
 
+- **Strict cache keys** can retain a verified test result after a sibling test's data file
+  changes. Shared fixture inputs, collection reads and directory consumers stay protected.
+  [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
 - **Verify CAS** does less work when loading and storing dependency traces.
   It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
   Dependency analysis ends its initial symbol walk once an observer requires a file-level walk.
   [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
+- **Test impact analysis** tracks individual files when a nested directory helper is used
+  only for direct, literal file reads. Edits to sibling files can now reuse cached results.
+  [Local path helpers](https://github.com/dariuszpanas/pyrn/issues/414)
 - **Detailed JSON reports** serialize directly from run results and traces. Large reports can stage
   encoded JSON in a temporary file to reduce peak process memory.
   [Report performance](https://github.com/dariuszpanas/pyrn/issues/309)
@@ -32,6 +45,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **Windows uv self-update** keeps the installed executable in place when `uv` is missing
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
+- **Test impact analysis** includes readers of runtime-selected paths when planning a
+  data file edit. The plan explains how to narrow broad selections with a symbol trace.
+  [Dynamic path readers](https://github.com/dariuszpanas/pyrn/issues/419)
 
 - **Verify audit capture** confirms that Python delivers audit events to the worker.
   A refused registration keeps that worker's results out of the cache and starts a
@@ -56,6 +72,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **Memoized Python metadata lookups** retain their repository directory dependencies when a
   worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
   [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
+- **Verify metadata lookups** can reuse passing results when a test replaces a declared
+  output at the checkout root. This requires a verified absence of distribution metadata
+  throughout the run. Ordinary directory listings still use the full inventory.
+  [Root metadata dependencies](https://github.com/dariuszpanas/pyrn/issues/407)
 - **FastAPI endpoint contexts** require an observed source lookup before Verify reuses the
   reader's result. Moving the endpoint to another line invalidates that result.
   [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
@@ -70,6 +90,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   · [Early pytest dependency reads](https://github.com/dariuszpanas/pyrn/issues/360)
 - **External pytest collection hooks** retain observed checkout data dependencies across
   collection units on the same worker. [Collection inputs](https://github.com/dariuszpanas/pyrn/issues/358)
+- **Subprocess tracing** omits command arguments and inline scripts from newly captured
+  dependencies. TIA conservatively selects the calling test file after repository changes
+  because the child can read files outside the tracer's view.
+  [Subprocess arguments](https://github.com/dariuszpanas/pyrn/issues/412)
 - **Python source line readers** invalidate Verify results after comment-only dependency edits.
   [Line tables](https://github.com/dariuszpanas/pyrn/issues/377)
   · [Formatted disassembly](https://github.com/dariuszpanas/pyrn/issues/379)
@@ -122,6 +146,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Windows worker startup](https://github.com/dariuszpanas/pyrn/issues/311)
 - The **GitHub Action** defaults to the binary version recorded in the action checkout.
   [Action version selection](https://github.com/dariuszpanas/pyrn/issues/341)
+- **Django detection** lets projects define their own `admin_user` fixture without sending tests
+  to the Django worker lane or adding Django model and admin dependencies.
+  [Fixture detection](https://github.com/dariuszpanas/pyrn/issues/411)
 
 ## [0.5.0] - 2026-12-08
 

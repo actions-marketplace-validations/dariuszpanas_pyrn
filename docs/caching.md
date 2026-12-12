@@ -79,8 +79,27 @@ selected tests execute without result reuse.
 
     On CPython with symbol tracing, stock `importlib.metadata` lookups retain their
     repository directory dependencies when a worker reuses a lookup across tests.
-    Adding or removing a directory entry invalidates each recorded consumer.
+    By default, adding or removing a directory entry invalidates each recorded consumer.
     [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
+
+    A worker can reuse an empty distribution lookup while another test replaces a declared
+    root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
+    tracing on CPython 3.12.15. The worker must observe the standard library build and reuse
+    the same empty lookup. The runner checks for distribution metadata before and after
+    execution and watches for transient changes on supported local Linux filesystems or
+    Windows NTFS volumes with readable change journals. Adding a `.dist-info` or `.egg-info`
+    entry invalidates the proof, even for Git-ignored paths. A directory listing still
+    requires the full inventory, and reading the output itself retains its content dependency.
+    A missing or interrupted watch prevents reuse based on metadata absence.
+    [Root metadata dependencies](https://github.com/dariuszpanas/pyrn/issues/407)
+
+    With strict symbol tracing, two tests in one module can reuse results independently
+    when each reads a different data file. The cache checks the literal's owning function,
+    the observed reader and the execution of the other test. It keeps shared collection
+    and fixture reads, directory listings, other reachable paths and all Python sources
+    in the dependency check. Incomplete evidence keeps the file-wide dependency.
+    This affects result reuse only. Test impact analysis still selects the test file.
+    [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
 
     FastAPI's stock endpoint context helper can reuse a file and line number within a worker.
     Verify can cache a result after observing the source lookup for that test. A test that

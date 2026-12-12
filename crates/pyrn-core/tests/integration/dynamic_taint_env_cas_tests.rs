@@ -10,9 +10,214 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pyrn_core::{
     CacheSafety, ChangedFileSpec, ChangedSymbols, ConfidenceTier, DependencyGraph,
-    DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, GraphConfig, InMemoryTree, PlanOptions,
-    TRACE_SCHEMA_VERSION_V2, plan_python_tests,
+    DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, EdgeKind, GraphConfig, InMemoryTree,
+    PlanOptions, TRACE_SCHEMA_VERSION_V2, UnknownPathPolicy, plan_python_tests,
 };
+
+#[test]
+fn case_asset_ownership_preserves_only_verified_independent_siblings() {
+    const FILE: &str = "tests/test_config.py";
+    const CONF: &str = "tests/conftest.py";
+    const APP: &str = "tests/apps/admin/__init__.py";
+    const JSON: &str = "tests/static/config.json";
+    const TOML: &str = "tests/static/config.toml";
+    const SOURCE: &str = r#"
+def test_json():
+    assert open("tests/static/config.json").read() == "{}"
+
+def test_toml():
+    assert open("tests/static/config.toml").read() == "x=1"
+"#;
+    let mut tree = InMemoryTree::default();
+    tree.insert(FILE, SOURCE.as_bytes().to_vec());
+    tree.insert(JSON, b"{}".to_vec());
+    tree.insert(TOML, b"x=1".to_vec());
+    // The subprocess import makes the directory edge to Python code transitive.
+    tree.insert(
+        CONF,
+        br#"import os, pytest, subprocess
+
+@pytest.fixture
+def apps(monkeypatch):
+    monkeypatch.syspath_prepend(os.path.join(os.path.dirname(__file__), "apps"))
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        APP,
+        b"from flask import Blueprint\nadmin = Blueprint('admin', __name__, static_folder='static')\n"
+            .to_vec(),
+    );
+    let traces = [("test_json", JSON), ("test_toml", TOML)].map(|(name, path)| DynamicTestTrace {
+        nodeid: format!("{FILE}::{name}"),
+        file_path: FILE.to_owned(),
+        outcome: "passed".to_owned(),
+        executed_py_files: vec![FILE.to_owned(), CONF.to_owned()],
+        executed_symbols: vec![format!("{FILE}::{name}"), format!("{CONF}::<module>")],
+        read_assets: vec![path.to_owned()],
+        ..DynamicTestTrace::default()
+    });
+    let check = |label: &str, tree: &InMemoryTree, records: &[DynamicTestTrace], retain: bool| {
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            records,
+            0.0,
+            "3.12".to_owned(),
+            "sys.monitoring+audit+environ+symbols+reflect_lines".to_owned(),
+        ));
+        let keys = |tree: &InMemoryTree| {
+            let graph = DependencyGraph::build(tree, Some(&index), GraphConfig::default());
+            for (from, to, kind) in [
+                (FILE, JSON, EdgeKind::RepoAssetLiteral),
+                (FILE, JSON, EdgeKind::DynamicTraceAsset),
+                (CONF, APP, EdgeKind::RepoAssetDirPrefix),
+                (APP, JSON, EdgeKind::RepoAssetDirPrefix),
+            ] {
+                assert!(
+                    graph.forward_deps[from][to].kinds.contains(&kind),
+                    "{label}"
+                );
+            }
+            graph
+                .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+                .into_iter()
+                .map(|record| {
+                    if retain {
+                        assert!(!record.safety.is_tainted(), "{record:?}");
+                    }
+                    (record.nodeid, record.cache_key)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = keys(tree);
+        let mut edited = tree.clone();
+        edited.insert(JSON, b"{\"changed\":true}".to_vec());
+        let after = keys(&edited);
+        let json = format!("{FILE}::test_json");
+        let toml = format!("{FILE}::test_toml");
+        assert_ne!(before[&json], after[&json], "{label}");
+        assert_eq!(before[&toml] == after[&toml], retain, "{label}");
+    };
+
+    check("independent readers", &tree, &traces, true);
+    check("missing case", &tree, &traces[..1], false);
+    let mut partial = traces.clone();
+    partial[1].executed_symbols.remove(0);
+    check("missing test entry", &tree, &partial, false);
+    let mut shared = traces.clone();
+    shared[1].read_assets.push(JSON.to_owned());
+    check("collection or shared fixture read", &tree, &shared, false);
+    let mut listing = traces.clone();
+    listing[1].listed_dirs.push("tests/static".to_owned());
+    check("directory consumer", &tree, &listing, false);
+    let mut active = traces.clone();
+    active[1].fixtures.push("apps".to_owned());
+    active[1].executed_symbols.push(format!("{CONF}::apps"));
+    check("active fixture", &tree, &active, false);
+    let mut imported = traces.clone();
+    imported[1].executed_py_files.push(APP.to_owned());
+    imported[1]
+        .executed_symbols
+        .push(format!("{APP}::<module>"));
+    check("independent import path", &tree, &imported, false);
+    tree.insert(FILE, format!("{SOURCE}\nSHARED = '{JSON}'\n").into_bytes());
+    check("module and body share a literal", &tree, &traces, false);
+}
+
+#[test]
+fn metadata_root_absence_requires_live_proof_and_keeps_broad_and_direct_dependencies() {
+    let file = "tests/test_metadata.py";
+    let files = BTreeSet::from([file.to_owned()]);
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        file,
+        b"def test_metadata(): pass\ndef test_other(): pass\n".to_vec(),
+    );
+    tree.insert("log.txt", b"initial".to_vec());
+    tree.insert("direct.json", b"{}\n".to_vec());
+    let mut traces = [
+        DynamicTestTrace {
+            nodeid: format!("{file}::test_metadata"),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            metadata_root_absent: true,
+            read_assets: vec!["direct.json".to_owned()],
+            ..DynamicTestTrace::default()
+        },
+        DynamicTestTrace {
+            nodeid: format!("{file}::test_other"),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            ..DynamicTestTrace::default()
+        },
+    ];
+    let build = |tree: &InMemoryTree, traces: &[DynamicTestTrace]| {
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            traces,
+            0.0,
+            "3.12".to_owned(),
+            "sys.monitoring+audit+environ+symbols+reflect_lines".to_owned(),
+        ));
+        DependencyGraph::build(
+            tree,
+            Some(&index),
+            GraphConfig {
+                unknown_path_policy: UnknownPathPolicy::MappedOnly,
+                ..GraphConfig::default()
+            },
+        )
+    };
+    let keys = |graph: &DependencyGraph| {
+        graph
+            .compute_cache_keys_with_metadata_root_absence(
+                &files,
+                &BTreeMap::new(),
+                ConfidenceTier::StrictImpacted,
+                None,
+                true,
+            )
+            .into_iter()
+            .map(|record| {
+                assert!(!record.safety.is_tainted(), "{record:?}");
+                record.cache_key
+            })
+            .collect::<Vec<_>>()
+    };
+    let graph = build(&tree, &traces);
+    assert!(graph.has_verified_metadata_root_absence(file));
+    let unverified = graph.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    assert_eq!(unverified.len(), 2);
+    assert!(unverified.iter().all(|key| key.safety.is_tainted()));
+    assert!(
+        !graph
+            .compute_file_collection_key_for_path(
+                file,
+                &BTreeMap::new(),
+                ConfidenceTier::StrictImpacted
+            )
+            .pure_static_collection_surface
+    );
+    let original = keys(&graph);
+    tree.insert("log.txt", b"regenerated".to_vec());
+    assert_eq!(keys(&build(&tree, &traces)), original);
+    tree.insert("direct.json", b"{\"new\": true}\n".to_vec());
+    assert_ne!(keys(&build(&tree, &traces)), original);
+
+    for changed in [
+        ChangedFileSpec::all("Example-1.0.DIST-INFO/METADATA"),
+        ChangedFileSpec::deleted("example-1.0.egg-info/PKG-INFO"),
+    ] {
+        let impact = graph.compute_impact_with_symbols(&[changed], ConfidenceTier::StrictImpacted);
+        assert!(impact.impacted.iter().any(|test| test.test_file == file));
+    }
+    let incomplete = build(&tree, &traces[..1]);
+    assert!(!incomplete.has_verified_metadata_root_absence(file));
+
+    traces[1].listed_dirs.push("./".to_owned());
+    let broad = build(&tree, &traces);
+    assert!(broad.requires_broad_root_inventory(file));
+    assert!(!broad.has_verified_metadata_root_absence(file));
+    assert!(broad.forward_deps[file].contains_key("log.txt"));
+}
 
 #[test]
 fn type_registry_plans_require_confined_source_uses() {
@@ -370,6 +575,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             read_assets: Vec::new(),
             boot_absent_assets: Vec::new(),
             listed_dirs: Vec::new(),
+            metadata_root_absent: false,
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),
             verified_reexport_bindings: BTreeSet::new(),

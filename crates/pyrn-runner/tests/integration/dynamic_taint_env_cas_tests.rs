@@ -2955,6 +2955,114 @@ async fn environ_iter_copy_and_environb_block_stale_cas_while_mock_patch_dict_st
     assert_eq!(out2.report.failed, 2);
 }
 
+#[tokio::test]
+async fn subprocess_traces_keep_taints_and_observed_reads_without_arguments() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let embedded = tmp.path().join("embedded.json");
+    let standalone = tmp.path().join("standalone.json");
+    // Both the script and an opaque word happen to name real repository files.
+    write_text(&repo.join("pass"), "unused");
+    write_text(&repo.join("payload.txt"), "unused");
+    write_text(&repo.join("observed.txt"), "ok");
+    let probe = r#"import pathlib, subprocess, sys
+
+def launch():
+    assert pathlib.Path('observed.txt').read_text() == 'ok'
+    argv = [sys.executable, '-c', 'pass', 'opaque-word', 'payload.txt', 'observed.txt']
+    if sys.platform == 'win32':
+        # Windows normally delivers one command-line string. Exercise list form too.
+        sys.audit('subprocess.Popen', sys.executable, argv, None, None)
+    subprocess.run(argv, check=True)
+"#;
+    write_text(
+        &repo.join("test_collect.py"),
+        &format!("{probe}\nlaunch()\ndef test_collect(): pass\n"),
+    );
+    write_text(
+        &repo.join("test_call.py"),
+        &format!("{probe}\ndef test_call(): launch()\n"),
+    );
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Verify, &repo, &python, "")
+        .expect("cache layout");
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cache),
+            trace_granularity: "test".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        trace_out: Some(embedded.clone()),
+        ..UnifiedRunOptions::default()
+    };
+    let result = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("embedded run");
+    assert_eq!(result.report.passed, 2, "{:?}", result.report.results);
+    assert_eq!(result.cache_seeded, 0);
+    let report = serde_json::to_string(&result.report).expect("serialize detailed report");
+    assert!(!report.contains("opaque-word"));
+
+    let status = Command::new(&python)
+        .current_dir(&repo)
+        .env(
+            "PYTHONPATH",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("python"),
+        )
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .env_remove("PYTEST_PLUGINS")
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-granularity",
+            "test",
+            "--pyrn-trace-out",
+        ])
+        .arg(&standalone)
+        .status()
+        .expect("standalone run");
+    assert!(status.success());
+
+    for path in [
+        embedded,
+        standalone,
+        layout.project_dir.join("dynamic_traces.json"),
+    ] {
+        let index = DynamicTraceIndex::load_json(&path).expect("load trace");
+        for node in ["test_collect.py::test_collect", "test_call.py::test_call"] {
+            let trace = &index.by_base_nodeid[node];
+            assert!(
+                trace.taint_reasons.contains("dynamic:subprocess.Popen"),
+                "{path:?} {node}"
+            );
+            assert!(
+                trace.read_assets.contains("observed.txt"),
+                "{path:?} {node}"
+            );
+            for argument in ["-c", "pass", "opaque-word", "payload.txt"] {
+                assert!(
+                    !trace.read_assets.contains(argument),
+                    "{path:?} {node} {argument}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn standalone_pytest_pyrn_trace_plugin_captures_collection_imports_and_environ_iter() {
     let Some(python) = test_python() else {
@@ -2986,20 +3094,23 @@ fn standalone_pytest_pyrn_trace_plugin_captures_collection_imports_and_environ_i
     let plugin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
     let pypath = std::env::join_paths([plugin_dir.as_path(), repo.as_path()]).expect("join_paths");
 
-    let status = Command::new(&python)
+    let mut command = Command::new(&python);
+    command
         .current_dir(&repo)
         .env("PYTHONPATH", pypath)
         .env_remove("PYTEST_ADDOPTS")
+        // On the second run the output file exists outside the checkout. Pin
+        // pytest's root so it does not use that argument to rebase node IDs.
         .args([
             "-m",
             "pytest",
+            "--rootdir=.",
             "-p",
             "pytest_pyrn_trace",
             "--pyrn-trace-out",
             &trace_out.to_string_lossy(),
-        ])
-        .status()
-        .expect("run standalone pytest_pyrn_trace");
+        ]);
+    let status = command.status().expect("run standalone pytest_pyrn_trace");
     assert!(status.success(), "standalone pytest_pyrn_trace failed");
 
     let idx = DynamicTraceIndex::load_json(&trace_out).expect("load standalone trace json");
@@ -3029,6 +3140,26 @@ fn standalone_pytest_pyrn_trace_plugin_captures_collection_imports_and_environ_i
         iter_agg.taint_reasons.contains("dynamic:environ_iter"),
         "expected collection-time dynamic:environ_iter taint in standalone trace: {:?}",
         iter_agg.taint_reasons
+    );
+
+    assert!(
+        command
+            .arg("--pyrn-redact-trace-env")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let text = fs::read_to_string(&trace_out).unwrap();
+    assert!(!text.contains("PYRN_STANDALONE_BOOT_FLAG"));
+    assert!(!text.contains("env_vars_read"));
+    let redacted = DynamicTraceIndex::from_json_str(&text).unwrap();
+    let boot = &redacted.by_base_nodeid["tests/test_boot.py::test_boot_values"];
+    assert!(boot.taint_reasons.contains("dynamic:redacted_env_v1"));
+    assert!(boot.read_assets.contains("assets/boot.txt"));
+    assert!(
+        redacted.by_base_nodeid["tests/test_iter_col.py::test_iter_loaded"]
+            .taint_reasons
+            .contains("dynamic:environ_iter")
     );
 }
 

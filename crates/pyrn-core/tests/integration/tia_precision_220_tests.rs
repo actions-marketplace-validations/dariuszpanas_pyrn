@@ -35,6 +35,45 @@ fn make_trace(backend: &str, tests: Vec<DynamicTestTrace>) -> DynamicTraceIndex 
 }
 
 #[test]
+fn subprocess_trace_selects_only_its_file_without_argument_paths() {
+    // An external fixture can spawn a child without a visible process call in the tree.
+    let mut tree = InMemoryTree::default();
+    let file = "tests/test_process.py";
+    tree.insert(file, b"def test_run(child): pass\n".to_vec());
+    tree.insert("tests/test_other.py", b"def test_other(): pass\n".to_vec());
+    tree.insert("input.txt", b"changed".to_vec());
+    tree.insert("helper.py", b"# comment\n".to_vec());
+    let mut config = cfg_of(&tree);
+    config.unknown_path_policy = pyrn_core::UnknownPathPolicy::MappedOnly;
+    config.project.tia_exclude.push("excluded.txt".to_owned());
+    let trace = make_trace(
+        "pyrn-worker.sys.monitoring+audit+environ",
+        vec![DynamicTestTrace {
+            nodeid: format!("{file}::test_run"),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            taint_reasons: vec!["dynamic:subprocess.Popen".to_owned()],
+            ..DynamicTestTrace::default()
+        }],
+    );
+    let graph = DependencyGraph::build(&tree, Some(&trace), config);
+    for tier in [
+        ConfidenceTier::StrictImpacted,
+        ConfidenceTier::TransitiveImpacted,
+    ] {
+        for edit in [
+            ChangedFileSpec::all("input.txt"),
+            ChangedFileSpec::deleted("removed.txt"),
+            ChangedFileSpec::with_symbols("helper.py", pyrn_core::ChangedSymbols::None),
+        ] {
+            assert_eq!(impacted_files(&graph, &[edit], tier), vec![file]);
+        }
+        assert!(impacted_files(&graph, &[], tier).is_empty());
+        assert!(impacted_files(&graph, &[ChangedFileSpec::all("excluded.txt")], tier).is_empty());
+    }
+}
+
+#[test]
 fn issue_220_lexical_and_existence_asset_io_precision_and_fail_closed_guards() {
     let mut tree = InMemoryTree::default();
     tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
@@ -311,6 +350,202 @@ fn issue_220_symbol_scoped_dynamic_reachability_and_eager_fail_closed_guards() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn issue_419_computed_pathlib_read_selects_its_caller_until_audited() {
+    let mut tree = InMemoryTree::default();
+    tree.insert("docs/guide.md", b"updated".to_vec());
+    tree.insert("docs/unrelated.md", b"other".to_vec());
+    tree.insert(
+        "demo.py",
+        b"from pathlib import Path\ndef show(name): return Path(name).read_text()\ndef up(): return 'ready'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_reader.py",
+        b"import os\nfrom demo import show\ndef test_doc(): assert show(os.environ['APP_DOC_NAME']) == 'guide'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_up.py",
+        b"from demo import up\ndef test_up(): assert up() == 'ready'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_outside.py",
+        b"def test_other(): pass\n".to_vec(),
+    );
+
+    let strict = ConfidenceTier::StrictImpacted;
+    let changed = |path: &str| ChangedFileSpec::all(path).with_content_only_regular_edit(true);
+    let reader = "tests/test_reader.py";
+    let graph = DependencyGraph::build(&tree, None, cfg_of(&tree));
+    let parsed = &graph.py_files["demo.py"];
+    assert!(parsed.symbol_audited_asset_io.contains("show"));
+    assert!(!parsed.module_audited_asset_io);
+    assert!(!parsed.has_checkout_sensitive_asset_io());
+    for path in ["docs/guide.md", "docs/unrelated.md"] {
+        assert_eq!(
+            impacted_files(&graph, &[changed(path)], strict),
+            vec![reader]
+        );
+    }
+    let mut deleted = tree.clone();
+    deleted.remove("docs/guide.md");
+    let after_delete = DependencyGraph::build(&deleted, None, cfg_of(&deleted));
+    assert_eq!(
+        impacted_files(
+            &after_delete,
+            &[ChangedFileSpec::deleted("docs/guide.md")],
+            strict
+        ),
+        vec![reader]
+    );
+
+    // A clean audit replaces the unresolved read with the observed path.
+    // A gap in coverage must keep the conservative fallback.
+    let trace = |taint_reasons| {
+        make_trace(
+            "pyrn-worker.sys.monitoring+audit+environ+symbols",
+            vec![DynamicTestTrace {
+                nodeid: format!("{reader}::test_doc"),
+                file_path: reader.to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec![reader.to_owned(), "demo.py".to_owned()],
+                executed_symbols: vec![format!("{reader}::test_doc"), "demo.py::show".to_owned()],
+                read_assets: vec!["docs/guide.md".to_owned()],
+                taint_reasons,
+                ..DynamicTestTrace::default()
+            }],
+        )
+    };
+    let clean = DependencyGraph::build(&tree, Some(&trace(vec![])), cfg_of(&tree));
+    assert_eq!(
+        impacted_files(&clean, &[changed("docs/guide.md")], strict),
+        vec![reader]
+    );
+    assert!(impacted_files(&clean, &[changed("docs/unrelated.md")], strict).is_empty());
+    let gap = trace(vec!["dynamic:external_file_read".to_owned()]);
+    let incomplete = DependencyGraph::build(&tree, Some(&gap), cfg_of(&tree));
+    assert_eq!(
+        impacted_files(&incomplete, &[changed("docs/unrelated.md")], strict),
+        vec![reader]
+    );
+}
+
+#[test]
+fn issue_419_pathlib_read_receivers_modes_and_alias_scope() {
+    let parse = |body: &str| {
+        let src = format!(
+            "from pathlib import Path as P\nimport pathlib\ndef fetch(name):\n    {body}\n"
+        );
+        let parsed =
+            pyrn_core::parse_python_file("helper.py", src.as_bytes(), "", &PyrnConfig::default());
+        assert!(!parsed.parse_fallback, "{body}");
+        parsed
+    };
+    for body in [
+        "return P(name).read_text(encoding='utf-8')",
+        "return pathlib.Path(name).read_bytes()",
+        "return (P('docs') / name).read_text()",
+        "p = P(name)\n    other = p\n    return other.read_bytes()",
+        "return P(name).open()",
+        "return P(name).open('rb')",
+        "return P(name).open(mode='a+')",
+        "return P(name).open(mode=name)",
+    ] {
+        let parsed = parse(body);
+        assert!(parsed.symbol_audited_asset_io.contains("fetch"), "{body}");
+        assert!(!parsed.uses_unresolvable_content_asset_io, "{body}");
+    }
+    for body in [
+        "return P(name)",
+        "return P(name).write_text('new')",
+        "return P(name).open(mode='wb')",
+        "return P(name).open('a')",
+        "return name.read_text()",
+        "return name.open('r')",
+        "return P('docs/guide.md').read_text(encoding=name)",
+        "return (pathlib.Path('docs') / 'guide.md').read_bytes()",
+        "p = P('docs/guide.md')\n    return p.open()",
+        "p = P(name)\ndef other(p): return p.read_text()",
+    ] {
+        assert!(!parse(body).uses_unresolvable_audited_asset_io, "{body}");
+    }
+    let scoped = parse(
+        "pass\np = P('docs/guide.md')\ndef dynamic(name):\n    p = P(name)\n    return p.read_text()\ndef literal(): return p.read_text()",
+    );
+    for other in ["P(name).exists()", "import glob\n    glob.glob(name)"] {
+        let mixed = parse(&format!("P(name).read_bytes()\n    {other}"));
+        assert!(mixed.has_checkout_sensitive_asset_io(), "{other}");
+    }
+    assert!(scoped.symbol_audited_asset_io.contains("dynamic"));
+    assert!(!scoped.symbol_audited_asset_io.contains("literal"));
+    assert!(
+        scoped
+            .asset_path_refs
+            .iter()
+            .any(|path| path == "docs/guide.md")
+    );
+}
+
+#[test]
+fn issue_419_builtin_open_tracks_computed_read_arguments_only() {
+    let mut tree = InMemoryTree::default();
+    tree.insert("docs/guide.md", b"updated".to_vec());
+    tree.insert("docs/unrelated.md", b"other".to_vec());
+    tree.insert(
+        "demo.py",
+        b"def show(name): return open(name).read()\ndef up(): return 'ready'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_reader.py",
+        b"import os\nfrom demo import show\ndef test_doc(): assert show(os.environ['APP_DOC_NAME']) == 'guide'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_up.py",
+        b"from demo import up\ndef test_up(): assert up() == 'ready'\n".to_vec(),
+    );
+    let graph = DependencyGraph::build(&tree, None, cfg_of(&tree));
+    assert_eq!(
+        impacted_files(
+            &graph,
+            &[ChangedFileSpec::all("docs/guide.md")],
+            ConfidenceTier::StrictImpacted
+        ),
+        vec!["tests/test_reader.py"]
+    );
+
+    for (src, dynamic) in [
+        ("def f(name): return open(file=name, mode='rb')", true),
+        ("def f(name): return open(name, 'r+')", true),
+        ("def f(name, mode): return open(name, mode)", true),
+        ("def f(name): return open(name, 'w')", false),
+        ("def f(name): return open(name, mode='xb')", false),
+        ("def f(open, name): return open(name)", false),
+        (
+            "def open(x): return x\ndef f(name): return open(name)",
+            false,
+        ),
+        (
+            "from other import open\ndef f(name): return open(name)",
+            false,
+        ),
+        ("def f(obj, name): return obj.open(name)", false),
+        ("def f(): return open(0)", false),
+        ("def f(): return open(file='docs/guide.md')", false),
+        (
+            "import os\ndef f(): return open(os.path.join('docs', 'guide.md'))",
+            false,
+        ),
+        (
+            "from pathlib import Path\ndef f(): return open(Path('docs') / 'guide.md')",
+            false,
+        ),
+    ] {
+        let parsed =
+            pyrn_core::parse_python_file("helper.py", src.as_bytes(), "", &PyrnConfig::default());
+        assert!(!parsed.parse_fallback, "{src}");
+        assert_eq!(parsed.uses_unresolvable_audited_asset_io, dynamic, "{src}");
+    }
 }
 
 #[test]

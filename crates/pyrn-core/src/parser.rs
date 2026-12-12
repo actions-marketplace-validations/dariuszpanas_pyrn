@@ -258,6 +258,10 @@ pub struct ParsedPyFile {
     pub pkgutil_package_refs: Vec<String>,
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
+    /// Literal paths occurring exclusively inside a single lazy test or fixture body.
+    /// Older parse records have no proof and keep the file-wide dependency.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) asset_body_owners: BTreeMap<String, String>,
     pub env_vars_read: Vec<String>,
     /// True when the file imports `django`, `pytest_django`, or `rest_framework`.
     #[serde(default)]
@@ -292,9 +296,13 @@ pub struct ParsedPyFile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_unresolvable_content_asset_io: bool,
     /// Subset of `uses_unresolvable_asset_io`: sites unconditionally observed by PEP 578 audit
-    /// hooks (`glob.glob`/`glob.iglob`, `ctypes.{CDLL,WinDLL,OleDLL,PyDLL,LibraryLoader}` escapes).
+    /// hooks (builtin and pathlib reads, `glob.glob`/`glob.iglob`, `ctypes` loader escapes).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_unresolvable_audited_asset_io: bool,
+    /// All audited sites are direct file reads. Missing evidence (including older
+    /// parse records) keeps the checkout-local treatment of other dynamic I/O.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) only_direct_audited_reads: bool,
     /// Subset of `uses_unresolvable_asset_io`: direct existence/file-kind/symlink-target probes
     /// (`exists`, `isfile`, `isdir`, `islink`, `realpath`, `resolve`, `readlink`, etc.) whose
     /// return value is invariant under in-place content edits to existing regular files with
@@ -481,6 +489,17 @@ pub struct ParsedPyFile {
 }
 
 impl ParsedPyFile {
+    /// A computed read has to participate in static impact selection, but the
+    /// operation itself does not reveal the checkout location. Callers still
+    /// check how the path was obtained, including __file__ and cwd access.
+    pub fn has_checkout_sensitive_asset_io(&self) -> bool {
+        self.uses_unresolvable_asset_io
+            && (!self.only_direct_audited_reads
+                || self.uses_unresolvable_content_asset_io
+                || self.uses_unresolvable_existence_asset_io
+                || self.uses_unresolvable_lexical_asset_io)
+    }
+
     pub(crate) fn has_module_reflective_escape(&self) -> bool {
         self.module_escaped_dyn_reflect || !self.guarded_reflective_reexports.is_empty()
     }
@@ -926,6 +945,8 @@ pub(crate) fn parse_python_file_with_registry_scan(
         in_class_body: false,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
+        local_path_reads: None,
+        body_asset_refs: BTreeMap::new(),
         env_vars_read: BTreeSet::new(),
         module_markers: BTreeSet::new(),
         module_usefixtures: Vec::new(),
@@ -954,6 +975,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         uses_dynamic_file_exec: false,
         uses_unresolvable_asset_io: false,
         uses_unresolvable_audited_asset_io: false,
+        has_other_audited_io: false,
         uses_unresolvable_existence_asset_io: false,
         uses_unresolvable_lexical_asset_io: false,
         any_dynamic_flags: DynamicSiteFlags::default(),
@@ -1374,6 +1396,22 @@ pub(crate) fn parse_python_file_with_registry_scan(
         }
     }
 
+    // Keep eager references separate until the entire module has been visited.
+    // A header, helper or second owner of the very same literal vetoes narrowing.
+    let mut asset_body_owners = BTreeMap::new();
+    for (path, owners) in ctx.body_asset_refs {
+        if ctx.asset_path_refs.insert(path.clone())
+            && owners.len() == 1
+            && let Some(owner) = owners.into_iter().next()
+            && !eager_reachable_syms.contains(&owner)
+            && symbols
+                .get(&owner)
+                .is_some_and(|s| s.kind == SymbolKind::Function)
+        {
+            asset_body_owners.insert(path, owner);
+        }
+    }
+
     ParsedPyFile {
         rel_path: rel_path.to_string(),
         raw_hash: raw_hash.to_string(),
@@ -1396,6 +1434,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         pkgutil_package_refs: ctx.pkgutil_package_refs.into_iter().collect(),
         django_call_commands: ctx.django_call_commands.into_iter().collect(),
         asset_path_refs: ctx.asset_path_refs.into_iter().collect(),
+        asset_body_owners,
         env_vars_read: ctx.env_vars_read.into_iter().collect(),
         imports_django: ctx.imports_django,
         uses_django_db_module: ctx.uses_django_db_module || mod_uses_db,
@@ -1411,6 +1450,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         uses_unresolvable_asset_io,
         uses_unresolvable_content_asset_io,
         uses_unresolvable_audited_asset_io,
+        only_direct_audited_reads: uses_unresolvable_audited_asset_io && !ctx.has_other_audited_io,
         uses_unresolvable_existence_asset_io,
         uses_unresolvable_lexical_asset_io,
         uses_unresolvable_dynamic_import,
@@ -4839,6 +4879,7 @@ pub(crate) const GETATTR_REQUEST_CTX_TAINT: &str = "network:getattr.request.ctx"
 pub(crate) const CWD_ABSPATH_TAINT: &str = "call:cwd_abspath";
 
 const PATH_INSTANCE_ALIAS: &str = "__pyrn_path__.instance";
+const DYNAMIC_PATH_INSTANCE_ALIAS: &str = "__pyrn_path__.dynamic_instance";
 
 fn is_benign_getattr_ctx_default(expr: &Expr, for_request: bool) -> bool {
     match expr {
@@ -6584,6 +6625,7 @@ fn fallback_parsed(
         pkgutil_package_refs: Vec::new(),
         django_call_commands: Vec::new(),
         asset_path_refs: Vec::new(),
+        asset_body_owners: BTreeMap::new(),
         env_vars_read: Vec::new(),
         imports_django: source.contains("from django")
             || source.contains("import django")
@@ -6605,6 +6647,7 @@ fn fallback_parsed(
         uses_unresolvable_asset_io: false,
         uses_unresolvable_content_asset_io: false,
         uses_unresolvable_audited_asset_io: false,
+        only_direct_audited_reads: false,
         uses_unresolvable_existence_asset_io: false,
         uses_unresolvable_lexical_asset_io: false,
         uses_unresolvable_dynamic_import: true,
@@ -6999,6 +7042,8 @@ struct ExtractCtx<'a> {
     in_class_body: bool,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
+    local_path_reads: Option<LocalPathReads>,
+    body_asset_refs: BTreeMap<String, BTreeSet<String>>,
     env_vars_read: BTreeSet<String>,
     module_markers: BTreeSet<String>,
     module_usefixtures: Vec<String>,
@@ -7027,6 +7072,7 @@ struct ExtractCtx<'a> {
     uses_dynamic_file_exec: bool,
     uses_unresolvable_asset_io: bool,
     uses_unresolvable_audited_asset_io: bool,
+    has_other_audited_io: bool,
     uses_unresolvable_existence_asset_io: bool,
     uses_unresolvable_lexical_asset_io: bool,
     any_dynamic_flags: DynamicSiteFlags,
@@ -8100,6 +8146,18 @@ impl ExtractCtx<'_> {
         {
             self.active_getattr_ctx_range = self.try_record_getattr_ctx_method(f, enclosing_sym);
         }
+        let local_reads = match full_stmt {
+            Stmt::FunctionDef(f) if class_name.is_none() => {
+                local_path_reads(f, self.provenance, self.nested_rebindings)
+            }
+            _ => None,
+        };
+        let prev_reads = std::mem::replace(&mut self.local_path_reads, local_reads);
+        let outer_assets = (lazy_fn_body
+            && class_name.is_none()
+            && is_test_or_fixture
+            && self.provenance.binding_counts.get(name.as_str()) == Some(&1))
+        .then(|| std::mem::take(&mut self.asset_path_refs));
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -8110,6 +8168,15 @@ impl ExtractCtx<'_> {
                 Some(body_taint_sym.as_str()),
                 &mut body_taints,
             );
+        }
+        self.local_path_reads = prev_reads;
+        if let Some(outer) = outer_assets {
+            for path in std::mem::replace(&mut self.asset_path_refs, outer) {
+                self.body_asset_refs
+                    .entry(path)
+                    .or_default()
+                    .insert(name.to_string());
+            }
         }
         if let (Some(saved), Some((prev_q, qual))) = (saved_dyn_flags, saved_fn_qual) {
             self.current_fn_qualname = prev_q;
@@ -10044,11 +10111,23 @@ impl ExtractCtx<'_> {
                 } else {
                     raw_callee.clone()
                 };
-                extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
-                if !io_callee.is_empty() {
-                    for expanded in self.expand_literal_getattr_bases(&io_callee) {
-                        if expanded != callee {
-                            extract_io_call_asset_paths(&expanded, call, &mut self.asset_path_refs);
+                // Suppress only this constructor's directory edge. Keep all other
+                // observations, including any independent reads of the same directory.
+                if self
+                    .local_path_reads
+                    .as_ref()
+                    .is_none_or(|r| r.constructor != call.range())
+                {
+                    extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
+                    if !io_callee.is_empty() {
+                        for expanded in self.expand_literal_getattr_bases(&io_callee) {
+                            if expanded != callee {
+                                extract_io_call_asset_paths(
+                                    &expanded,
+                                    call,
+                                    &mut self.asset_path_refs,
+                                );
+                            }
                         }
                     }
                 }
@@ -10569,7 +10648,12 @@ impl ExtractCtx<'_> {
                 if matches!(binop.op, Operator::Div)
                     && let Some((joined, base_expr)) = extract_path_div_chain(expr)
                 {
-                    record_io_asset_path(&joined, &mut self.asset_path_refs);
+                    let path = self
+                        .local_path_reads
+                        .as_ref()
+                        .and_then(|r| r.leaves.get(&expr.range().start()))
+                        .unwrap_or(&joined);
+                    record_io_asset_path(path, &mut self.asset_path_refs);
                     // Visit only the base expression before the literal `/` chain so intermediate
                     // directory prefixes (e.g. `ROOT / "templates"` inside `ROOT / "templates" / "index.html"`)
                     // do not spuriously register whole-directory watches, while any calls or names in
@@ -11270,6 +11354,7 @@ impl ExtractCtx<'_> {
                             {
                                 if !is_io_esc_mod && is_audited_ctypes_loader_callee(&cand) {
                                     self.uses_unresolvable_audited_asset_io = true;
+                                    self.has_other_audited_io = true;
                                 } else {
                                     self.uses_unresolvable_asset_io = true;
                                 }
@@ -11584,15 +11669,19 @@ impl ExtractCtx<'_> {
         }
     }
 
-    fn path_instance_aliases(&self) -> BTreeSet<String> {
+    fn path_instance_aliases(&self) -> BTreeMap<String, bool> {
         self.module_import_aliases
             .iter()
             .filter(|(_, targets)| targets.contains(PATH_INSTANCE_ALIAS))
-            .map(|(name, _)| name.clone())
+            .map(|(name, targets)| (name.clone(), targets.contains(DYNAMIC_PATH_INSTANCE_ALIAS)))
             .collect()
     }
 
-    fn restore_local_path_instance_aliases(&mut self, body: &[Stmt], outer: &BTreeSet<String>) {
+    fn restore_local_path_instance_aliases(
+        &mut self,
+        body: &[Stmt],
+        outer: &BTreeMap<String, bool>,
+    ) {
         use ruff_python_ast::visitor::{self, Visitor};
 
         struct RemoveSharedBindings<'a>(&'a mut BTreeSet<String>);
@@ -11617,8 +11706,8 @@ impl ExtractCtx<'_> {
 
         let mut locals: BTreeSet<_> = self
             .path_instance_aliases()
-            .difference(outer)
-            .cloned()
+            .into_iter()
+            .filter_map(|(name, dynamic)| (outer.get(&name) != Some(&dynamic)).then_some(name))
             .collect();
         if locals.is_empty() {
             return;
@@ -11634,9 +11723,43 @@ impl ExtractCtx<'_> {
             if !locals.contains(name) {
                 return true;
             }
-            targets.remove(PATH_INSTANCE_ALIAS);
+            // A local computed path may have shadowed an outer literal path.
+            if !outer.contains_key(name) {
+                targets.remove(PATH_INSTANCE_ALIAS);
+            }
+            targets.remove(DYNAMIC_PATH_INSTANCE_ALIAS);
             !targets.is_empty()
         });
+    }
+
+    // The normal expression visitor already retains literal constructor
+    // arguments, joins and slash chains as edges. A bare name passed to open
+    // is unresolved unless it names a path constructed from known literals.
+    fn path_target_is_dynamic(&self, expr: &Expr) -> bool {
+        let receiver = unwrap_named_expr(expr);
+        match receiver {
+            Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::NumberLiteral(_) => false,
+            Expr::Name(name) => {
+                self.module_import_aliases
+                    .get(name.id.as_str())
+                    .is_none_or(|targets| {
+                        !targets.contains(PATH_INSTANCE_ALIAS)
+                            || targets.contains(DYNAMIC_PATH_INSTANCE_ALIAS)
+                    })
+            }
+            Expr::Call(call) if call.arguments.args.last().and_then(expr_as_str).is_none() => true,
+            Expr::Call(call)
+                if call.arguments.keywords.is_empty()
+                    && call.arguments.args.iter().all(expr_is_str_literal)
+                    && matches!(
+                        dotted_expr_name(&call.func).as_deref(),
+                        Some("os.path.join" | "path.join" | "posixpath.join" | "ntpath.join")
+                    ) =>
+            {
+                false
+            }
+            _ => !self.extract_literal_path_receiver(receiver, &mut BTreeSet::new()),
+        }
     }
 
     fn is_path_like_expr(&self, expr: &Expr) -> bool {
@@ -11851,6 +11974,7 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_lexical_asset_io = true;
                     } else if matches!(attr, "glob" | "iglob") {
                         self.uses_unresolvable_audited_asset_io = true;
+                        self.has_other_audited_io = true;
                     } else if is_existence_or_kind_only_fs_attr(attr) {
                         self.uses_unresolvable_existence_asset_io = true;
                     } else {
@@ -11891,10 +12015,44 @@ impl ExtractCtx<'_> {
         if handled_mod_meta {
             return;
         }
+        if io_callee == "open"
+            && !self.namespace_bindings.contains("open")
+            && !self.namespace_bindings.contains("*")
+            && !self.local_bound_names.contains("open")
+            && open_may_read(call, 1)
+            && let Some(file) = call.arguments.args.first().or_else(|| {
+                call.arguments
+                    .keywords
+                    .iter()
+                    .find(|kw| kw.arg.as_deref() == Some("file"))
+                    .map(|kw| &kw.value)
+            })
+            && self.path_target_is_dynamic(file)
+        {
+            self.uses_unresolvable_audited_asset_io = true;
+            self.dynamic_import_reasons
+                .insert("reflected_io:direct.builtins.open(<dynamic>)".to_owned());
+        }
         let Expr::Attribute(attr_expr) = unwrap_named_expr(call.func.as_ref()) else {
             return;
         };
         let attr = attr_expr.attr.as_str();
+        if matches!(attr, "read_text" | "read_bytes" | "open") {
+            // Path construction alone does no I/O. The receiver carries the
+            // path, while method arguments describe the encoding or mode.
+            if (attr != "open" || open_may_read(call, 0))
+                && self.is_path_like_expr(&attr_expr.value)
+                && self.path_target_is_dynamic(&attr_expr.value)
+            {
+                // PEP 578 observes the underlying open. Only a complete, clean
+                // audit can replace this site's broad mask with exact reads.
+                self.uses_unresolvable_audited_asset_io = true;
+                self.dynamic_import_reasons.insert(format!(
+                    "reflected_io:direct.pathlib.Path.{attr}(<dynamic>)"
+                ));
+            }
+            return;
+        }
         let is_unambiguous_method = matches!(
             attr,
             "stat"
@@ -12471,11 +12629,16 @@ impl ExtractCtx<'_> {
             }
         }
         if self.is_path_like_expr(inner_val) {
+            let dynamic = self.path_target_is_dynamic(inner_val);
             for name in names {
-                self.module_import_aliases
+                let targets = self
+                    .module_import_aliases
                     .entry((*name).to_owned())
-                    .or_default()
-                    .insert(PATH_INSTANCE_ALIAS.to_owned());
+                    .or_default();
+                targets.insert(PATH_INSTANCE_ALIAS.to_owned());
+                if dynamic {
+                    targets.insert(DYNAMIC_PATH_INSTANCE_ALIAS.to_owned());
+                }
             }
         }
         if self.is_os_path_like_expr(inner_val) {
@@ -15522,6 +15685,19 @@ fn is_path_ctor_name(name: &str) -> bool {
     )
 }
 
+fn open_may_read(call: &ast::ExprCall, mode_index: usize) -> bool {
+    let mode = call.arguments.args.get(mode_index).or_else(|| {
+        call.arguments
+            .keywords
+            .iter()
+            .find(|kw| kw.arg.as_deref() == Some("mode"))
+            .map(|kw| &kw.value)
+    });
+    // Missing, computed and update (+) modes may all read the file.
+    mode.and_then(expr_as_str)
+        .is_none_or(|s| s.contains('+') || !s.contains(['w', 'a', 'x']))
+}
+
 fn is_non_content_fs_metadata_attr(attr: &str) -> bool {
     // Non-byte-content filesystem metadata / probe attributes (timestamps, mode/permissions,
     // UID/GID, inode/device, symlink target, mount/special-file type, free space, xattrs, or
@@ -16267,6 +16443,107 @@ fn extract_resources_files_pkg_dir(expr: &Expr) -> Option<String> {
     Some(trimmed.replace('.', "/"))
 }
 
+struct LocalPathReads {
+    constructor: ruff_text_size::TextRange,
+    leaves: BTreeMap<ruff_text_size::TextSize, String>,
+}
+
+/// Prove the complete lifetime of a nested directory helper. A module-level helper can
+/// have callers in other files. Within the enclosing function, require a straight-line
+/// sequence of literal reads so aliases, rebinding, introspection and escapes fail closed.
+fn local_path_reads(
+    outer: &ast::StmtFunctionDef,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> Option<LocalPathReads> {
+    let [Stmt::FunctionDef(helper), uses @ ..] = outer.body.as_slice() else {
+        return None;
+    };
+    if uses.is_empty()
+        || [outer, helper].iter().any(|f| {
+            f.is_async
+                || !f.decorator_list.is_empty()
+                || f.type_params.is_some()
+                || !f.parameters.is_empty()
+                || f.returns.is_some()
+        })
+        || helper.name.as_str() == "Path"
+        || rebindings.contains("*")
+        || rebindings.contains("Path")
+        || !provenance.is_from_origin("Path", &["pathlib"], "Path", None)
+    {
+        return None;
+    }
+    let [Stmt::Return(ret)] = helper.body.as_slice() else {
+        return None;
+    };
+    let Expr::Call(ctor) = ret.value.as_deref()? else {
+        return None;
+    };
+    let [arg] = ctor.arguments.args.as_slice() else {
+        return None;
+    };
+    if !matches!(ctor.func.as_ref(), Expr::Name(n) if n.id.as_str() == "Path")
+        || !ctor.arguments.keywords.is_empty()
+        || !provenance.is_import_available_at(&ctor.func)
+    {
+        return None;
+    }
+
+    fn component(expr: &Expr) -> Option<&str> {
+        let s = expr_as_str(expr)?;
+        (s == s.trim() && !s.contains(['/', '\\', ':']) && is_valid_io_asset_path(s)).then_some(s)
+    }
+    let directory = component(arg)?;
+    let mut leaves = BTreeMap::new();
+    for stmt in uses {
+        let value = match stmt {
+            Stmt::Assert(a) if a.msg.is_none() => a.test.as_ref(),
+            Stmt::Expr(e) => e.value.as_ref(),
+            Stmt::Return(r) => r.value.as_deref()?,
+            _ => return None,
+        };
+        let read = match value {
+            Expr::Compare(c) => match c.operands.as_ref() {
+                [read, lit] if expr_is_any_literal(lit) => read,
+                [lit, read] if expr_is_any_literal(lit) => read,
+                _ => return None,
+            },
+            other => other,
+        };
+        let Expr::Call(call) = read else { return None };
+        let Expr::Attribute(method) = call.func.as_ref() else {
+            return None;
+        };
+        let Expr::BinOp(path) = method.value.as_ref() else {
+            return None;
+        };
+        let Expr::Call(base) = path.left.as_ref() else {
+            return None;
+        };
+        if !matches!(method.attr.as_str(), "read_text" | "read_bytes")
+            || !call.arguments.args.is_empty()
+            || !call.arguments.keywords.is_empty()
+            || !matches!(path.op, Operator::Div)
+            || !matches!(base.func.as_ref(), Expr::Name(n) if n.id.as_str() == helper.name.as_str())
+            || !base.arguments.args.is_empty()
+            || !base.arguments.keywords.is_empty()
+        {
+            return None;
+        }
+        let file = component(&path.right)?;
+        let joined = format!("{directory}/{file}");
+        if !is_valid_io_asset_path(&joined) {
+            return None;
+        }
+        leaves.insert(path.range().start(), joined);
+    }
+    Some(LocalPathReads {
+        constructor: ctor.range(),
+        leaves,
+    })
+}
+
 fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = expr;
@@ -16402,7 +16679,7 @@ fn class_enables_django_databases(body: &[Stmt]) -> bool {
     false
 }
 
-fn is_valid_py_ident(seg: &str) -> bool {
+pub(crate) fn is_valid_py_ident(seg: &str) -> bool {
     let mut chars = seg.chars();
     let Some(first) = chars.next() else {
         return false;

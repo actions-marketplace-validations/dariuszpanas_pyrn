@@ -27,6 +27,9 @@ _CTYPES_INIT_EXEMPT_EVENTS = frozenset({"ctypes.dlopen", "ctypes.dlsym"})
 _SOCKETPAIR_EXEMPT_EVENTS = frozenset({"socket.connect", "socket.bind"})
 _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
     {
+        # Even an existing path can be inline code or an opaque command argument.
+        # Record the process event only. Actual file reads have separate audit events.
+        "subprocess.Popen",
         "os.system",
         "os.exec",
         "os.spawn",
@@ -91,7 +94,6 @@ _AUDIT_EVENTS = (
             "glob.glob/2",
             "pathlib.Path.glob",
             "pathlib.Path.rglob",
-            "subprocess.Popen",
         }
     )
     | _SOCKETPAIR_EXEMPT_EVENTS
@@ -1038,50 +1040,6 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 _record_audit_dir_path(tracer, cap, col_cap, _glob_wildcard_dir_probe(target_path))
             else:
                 _record_audit_asset_path(tracer, cap, col_cap, target_path)
-    elif event == "subprocess.Popen":
-        if cap is not None:
-            tracer._add_cap_taint(cap, "dynamic:subprocess.Popen")
-            argv = args[1] if len(args) > 1 else ()
-            if isinstance(argv, (list, tuple)):
-                for part in argv:
-                    rel, _ = _normalize_trace_repo_rel(
-                        part,
-                        tracer.root_str,
-                        tracer.root_lower,
-                        tracer.real_root_str,
-                        tracer.real_root_lower,
-                        tracer.raw_root_str,
-                        tracer.raw_root_lower,
-                    )
-                    if rel is not None:
-                        tracer._add_cap_asset(cap, rel)
-        elif col_cap is not None:
-            caller_rel = _repo_caller_rel(
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.real_root_str,
-                tracer.real_root_lower,
-                tracer.raw_root_str,
-                tracer.raw_root_lower,
-            )
-            if caller_rel is not None:
-                col_cap.taint_reasons.add("dynamic:subprocess.Popen")
-                tracer.record_import_taint(caller_rel, "dynamic:subprocess.Popen")
-                argv = args[1] if len(args) > 1 else ()
-                if isinstance(argv, (list, tuple)):
-                    for part in argv:
-                        rel, _ = _normalize_trace_repo_rel(
-                            part,
-                            tracer.root_str,
-                            tracer.root_lower,
-                            tracer.real_root_str,
-                            tracer.real_root_lower,
-                            tracer.raw_root_str,
-                            tracer.raw_root_lower,
-                        )
-                        if rel is not None:
-                            col_cap.read_assets.add(rel)
-                            tracer.record_import_asset(caller_rel, rel)
     elif event in _SOCKETPAIR_EXEMPT_EVENTS:
         if _is_stdlib_socketpair_connect(args):
             return
@@ -2006,7 +1964,7 @@ class _PyrnTracer:
             rec["taint_reasons"] = taint_reasons
         self.records.append(rec)
 
-    def flush(self) -> None:
+    def flush(self, *, redact_env: bool = False) -> None:
         total_wall_ms = (time.perf_counter_ns() - self.session_start_ns) / 1_000_000.0
         shared_fields = (
             "executed_py_files",
@@ -2019,6 +1977,12 @@ class _PyrnTracer:
             "taint_reasons",
         )
         records = [dict(r) for r in self.records]
+        if redact_env:
+            for record in records:
+                if record.pop("env_vars_read", None):
+                    taints = set(record.get("taint_reasons", []))
+                    taints.add("dynamic:redacted_env_v1")
+                    record["taint_reasons"] = sorted(taints)
         if self.enable_audit and _UNVERIFIED_AUDIT_CALLBACK:
             for record in records:
                 taints = set(record.get("taint_reasons", []))
@@ -2088,6 +2052,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--pyrn-trace-out",
         default=None,
         help="Write PEP 669 sys.monitoring dynamic TIA trace JSON to this path",
+    )
+    group.addoption(
+        "--pyrn-redact-trace-env",
+        action="store_true",
+        default=False,
+        help="Omit environment names from exported traces and rerun affected tests on replay",
     )
     group.addoption(
         "--pyrn-granularity",
@@ -2288,7 +2258,7 @@ def _close_tracer(config: pytest.Config) -> None:
     if tracer is not None:
         del config.stash[_TRACER_KEY]
         tracer.uninstall()
-        tracer.flush()
+        tracer.flush(redact_env=config.getoption("pyrn_redact_trace_env"))
 
 
 @pytest.hookimpl(hookwrapper=True)

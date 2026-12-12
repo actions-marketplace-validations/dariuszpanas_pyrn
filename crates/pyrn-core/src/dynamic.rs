@@ -191,6 +191,9 @@ pub struct DynamicTestTrace {
     /// Repository-relative directories listed/globbed during this test (`os.listdir`/`os.scandir`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listed_dirs: Vec<String>,
+    /// A verified stock metadata lookup observed no candidates at the checkout root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_root_absent: bool,
     /// Environment variable **names** actually read during this test (captured via `os.environ`
     /// read proxy and `os.getenv`). Raw values are never persisted.
     #[serde(
@@ -208,6 +211,21 @@ pub struct DynamicTestTrace {
     /// Dynamic taint reasons observed at runtime (`dynamic:subprocess.Popen`, `dynamic:socket.connect`, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taint_reasons: Vec<String>,
+}
+
+impl DynamicTestTrace {
+    /// Hide environment dependencies on an export copy. Replay must rerun this test
+    /// because its cache key can no longer account for those reads.
+    pub fn redact_env_reads(&mut self) {
+        const REASON: &str = "dynamic:redacted_env_v1";
+        if !self.env_vars_read.is_empty() {
+            self.env_vars_read.clear();
+            if !self.taint_reasons.iter().any(|reason| reason == REASON) {
+                self.taint_reasons.push(REASON.to_owned());
+                self.taint_reasons.sort_unstable();
+            }
+        }
+    }
 }
 
 /// Top-level JSON trace bundle emitted by `pyrn_worker.py` or `pytest_pyrn_trace.py`.
@@ -347,6 +365,18 @@ fn insert_str_if_absent(set: &mut BTreeSet<String>, value: &str) {
     }
 }
 
+fn normalize_listed_directory(path: &str) -> String {
+    let normalized = normalize_rel_path(path);
+    if normalized.is_empty() && !path.is_empty() {
+        return ".".to_owned();
+    }
+    if normalized.ends_with('/') {
+        normalized.trim_end_matches('/').to_owned()
+    } else {
+        normalized
+    }
+}
+
 impl DynamicTraceFile {
     /// Build a deduplicated schema v2 trace file, factoring dependencies common to all tests in a
     /// multi-test file into `file_shared[file_path]` while remaining 100% lossless on expansion.
@@ -382,14 +412,7 @@ impl DynamicTraceFile {
             norm.listed_dirs = sort_dedup_vec(
                 norm.listed_dirs
                     .into_iter()
-                    .map(|p| {
-                        let n = normalize_rel_path(&p);
-                        if n == "." {
-                            n
-                        } else {
-                            n.trim_end_matches('/').to_owned()
-                        }
-                    })
+                    .map(|p| normalize_listed_directory(&p))
                     .collect(),
             );
             norm.fixtures = sort_dedup_vec(norm.fixtures);
@@ -527,6 +550,9 @@ pub struct AggregatedDynamicDeps {
     pub read_assets: BTreeSet<String>,
     pub boot_absent_assets: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
+    /// A verified root metadata observation with no broad root listing in the aggregate.
+    pub metadata_root_absent: bool,
+    pub(crate) has_metadata_root_observation: bool,
     /// Observed environment variable names read dynamically (keys only; raw values are never stored).
     pub env_vars_read: BTreeSet<String>,
     /// Observed pytest fixture names active for this test / file.
@@ -563,6 +589,24 @@ pub struct AggregatedDynamicDeps {
 }
 
 impl AggregatedDynamicDeps {
+    fn merge_metadata_root_absence(&mut self, observed: bool) {
+        self.has_metadata_root_observation |= observed;
+        if !(observed || self.metadata_root_absent) {
+            return;
+        }
+        if !self.verified_pep669_audit
+            || self
+                .taint_reasons
+                .contains("dynamic:unverified_directory_path")
+            || self
+                .taint_reasons
+                .contains("dynamic:unverified_metadata_lookup")
+        {
+            self.listed_dirs.insert(".".to_owned());
+        }
+        self.metadata_root_absent = !self.listed_dirs.contains(".");
+    }
+
     fn merge_verified_reflection(&mut self, trace: &DynamicTestTrace) {
         // An observation from one parameter variant cannot verify another.
         if self.dynamic_test_count == 0 {
@@ -905,14 +949,9 @@ impl DynamicTraceIndex {
                 insert_str_if_absent(&mut base_agg.boot_absent_assets, &norm);
             }
             for dir in &t.listed_dirs {
-                let norm = normalize_rel_path(dir);
-                let clean = if norm == "." {
-                    norm.as_str()
-                } else {
-                    norm.trim_end_matches('/')
-                };
-                insert_str_if_absent(&mut file_agg.listed_dirs, clean);
-                insert_str_if_absent(&mut base_agg.listed_dirs, clean);
+                let clean = normalize_listed_directory(dir);
+                insert_str_if_absent(&mut file_agg.listed_dirs, &clean);
+                insert_str_if_absent(&mut base_agg.listed_dirs, &clean);
             }
             for env_k in &t.env_vars_read {
                 insert_str_if_absent(&mut file_agg.env_vars_read, env_k);
@@ -934,6 +973,8 @@ impl DynamicTraceIndex {
                 insert_str_if_absent(&mut file_agg.taint_reasons, reason);
                 insert_str_if_absent(&mut base_agg.taint_reasons, reason);
             }
+            file_agg.merge_metadata_root_absence(t.metadata_root_absent);
+            base_agg.merge_metadata_root_absence(t.metadata_root_absent);
             file_agg.total_duration_ms += t.duration_ms;
             file_agg.dynamic_test_count += 1;
             base_agg.total_duration_ms += t.duration_ms;
