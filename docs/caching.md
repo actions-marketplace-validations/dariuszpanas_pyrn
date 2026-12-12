@@ -33,7 +33,9 @@ cache exclusions removed.
     Verify on CPython 3.12 can reuse results with inline-snapshot 0.37.0 and an explicit
     `--inline-snapshot=disable`. It checks the live reporting hook, inactive state,
     pytest input capture, and pending session cleanup. The check covers stock assertion rewriting
-    and the verified idle waits in Trio and CPython's thread pool. Started worker sessions still
+    and the verified idle waits in Trio and CPython's thread pool. When an AnyIO worker
+    is notifying the event loop or waiting on its queue, PyRN gives it one chance to finish
+    shutdown before checking the session. A live AnyIO worker blocks reuse. Started worker sessions
     run the completion and cleanup hooks before returning, including in daemon mode.
 
     Active reporting, implicit CI diagnostics, changed hooks, and unchecked cleanup can require
@@ -81,6 +83,15 @@ selected tests execute without result reuse.
     repository directory dependencies when a worker reuses a lookup across tests.
     By default, adding or removing a directory entry invalidates each recorded consumer.
     [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
+
+    In one-shot strict Verify runs with symbol tracing on CPython 3.12.15, an empty
+    distribution lookup in a subdirectory can depend on just its inventory. Editing an
+    existing file can preserve that hit. Changing membership, including adding an ignored
+    file, invalidates it. This applies to the stock lookup through an absolute path when
+    the runner verifies the directory contents before and after the run. Ordinary listings,
+    possible distribution metadata and incomplete traces retain broader dependencies.
+    Direct file reads and static dependencies still count.
+    [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
 
     A worker can reuse an empty distribution lookup while another test replaces a declared
     root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
@@ -222,6 +233,19 @@ Python code retain semantic comment/format pruning under the strict tier.
 
 ### Reflective namespaces and generic declarations
 
+Strict cache keys can keep a result when an unrelated method changes in a module
+of plain classes. A literal read such as `Generator.__dict__["enabled"]` must resolve
+to a scalar field on the imported class. The same check can isolate a no-argument
+function returning a literal when its module also stores other functions in a plain
+dictionary with literal keys.
+
+Both cases require a chain of unambiguous named imports and complete symbol traces
+for every test in the file. A source reader, an eager call during initialization,
+decorated classes or incomplete observations keep the broader dependencies. Test
+impact analysis still selects the affected files for verification.
+[Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
+· [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
+
 A constant lookup of a known binding, such as `globals()["helper"]()` or
 `globals().get("helper")()`, contributes an ordinary symbol reference. This tracks local and
 imported helpers while preserving precision for unrelated symbols. Constant `locals()` and
@@ -327,7 +351,9 @@ tracing.
     use observed Trio waits. The partial must keep the same binding through signature
     return. Garbage collection during the check or custom signal handlers keep the
     call reflective.
-    Signatures with a custom tuple subclass for positional defaults retain the reflection taint.
+    Signatures with a custom tuple subclass for positional defaults or a `dict` subclass
+    for the function's `__dict__` retain the reflection taint. The worker avoids calling
+    a custom `items()` method while checking for signature overrides.
 
     Checked signatures, type evaluation calls, and boot-time dataclass field reads retain the
     reflection taint when the garbage collection callback list captured at worker startup

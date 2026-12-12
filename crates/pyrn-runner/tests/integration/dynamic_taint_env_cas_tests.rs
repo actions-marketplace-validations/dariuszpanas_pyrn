@@ -303,6 +303,124 @@ def capture_failure():
 }
 
 #[tokio::test]
+async fn literal_class_field_keeps_its_hit_when_lookup_and_source_readers_rerun() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let aliases = repo.join("probe/aliases.py");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    let original = r#"class Generator:
+    enabled = True
+
+class AliasPath:
+    def lookup():
+        return 'world'
+"#;
+    write_text(&repo.join("probe/__init__.py"), "");
+    write_text(&aliases, original);
+    write_text(
+        &repo.join("probe/flags.py"),
+        "from .aliases import Generator\n\ndef enabled():\n    return Generator.__dict__['enabled']\n",
+    );
+    write_text(
+        &repo.join("tests/test_field.py"),
+        "from probe.flags import enabled\n\ndef test_field():\n    assert enabled() is True\n",
+    );
+    write_text(
+        &repo.join("tests/test_lookup.py"),
+        "from probe.aliases import AliasPath\n\ndef lookup():\n    return AliasPath.lookup()\n\ndef test_lookup():\n    assert lookup() == 'world'\n",
+    );
+    write_text(
+        &repo.join("tests/test_source.py"),
+        r#"import inspect
+from probe.aliases import AliasPath
+
+def test_source():
+    assert "return 'world'" in inspect.getsource(AliasPath)
+"#,
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("cold run");
+    assert!(cold.report.trace_symbols_verified);
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    let field = "tests/test_field.py::test_field";
+    let lookup = "tests/test_lookup.py::test_lookup";
+    let source = "tests/test_source.py::test_source";
+    for (nodeid, called) in [(field, false), (lookup, true), (source, false)] {
+        let trace = cold
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid == nodeid)
+            .expect("cold trace");
+        assert_eq!(
+            trace
+                .executed_symbols
+                .iter()
+                .any(|s| s == "probe/aliases.py::AliasPath.lookup"),
+            called,
+            "{nodeid}: {trace:?}"
+        );
+    }
+    let warm = run().await.expect("warm run");
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+
+    write_text(&aliases, &original.replace("world", "WORLD"));
+    let edited = run().await.expect("run after editing the lookup body");
+    for (nodeid, outcome) in [
+        (field, TestOutcome::Cached),
+        (lookup, TestOutcome::Failed),
+        (source, TestOutcome::Failed),
+    ] {
+        assert!(
+            edited
+                .report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == outcome),
+            "{nodeid} expected {outcome:?}, got {:?} with cold traces {:?}",
+            edited.report.results,
+            cold.report.traces
+        );
+    }
+}
+
+#[tokio::test]
 async fn verified_initializer_preserves_cache_for_unentered_lazy_imports() {
     let Some(python) = test_python() else {
         return;
@@ -1329,6 +1447,116 @@ def test_reflect_only():
 }
 
 #[tokio::test]
+async fn collection_reflection_placement_recovers_independent_hit_and_checks_edits() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)"])
+        .output()
+        .expect("inspect the CPython evaluator")
+        .status
+        .success()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = str\n");
+    write_text(
+        &repo.join("schema.py"),
+        r#"import typing
+from field_type import VALUE_TYPE
+
+def evaluate(value, globalns):
+    return typing._eval_type(value, globalns, {})
+
+RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
+"#,
+    );
+    write_text(
+        &repo.join("test_schema.py"),
+        "from schema import RESOLVED\ndef test_schema():\n    assert RESOLVED is str\n",
+    );
+    write_text(&repo.join("color.py"), "def as_hex():\n    return '#abc'\n");
+    write_text(
+        &repo.join("test_color.py"),
+        "from color import as_hex\ndef test_color():\n    assert as_hex() == '#abc'\n",
+    );
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Verify, &repo, &python, "")
+        .expect("cache layout");
+    // Force the adverse LPT order with an old-format timing file. The producer
+    // remains more expensive on the second run, so only placement can help.
+    write_text(
+        &layout.timings_path,
+        r#"{"file_ms":{"test_schema.py":1000,"test_color.py":1},"test_ms":{}}"#,
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(cache),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("producer first");
+    assert_eq!(cold.report.passed, 2);
+    assert_eq!(cold.report.traces.len(), 2);
+    let reflected = |trace: &pyrn_core::DynamicTestTrace| {
+        trace
+            .taint_reasons
+            .iter()
+            .any(|tag| tag == "dynamic:reflect_line:schema.py::evaluate")
+    };
+    assert!(
+        cold.report.traces.iter().all(reflected),
+        "{:?}",
+        cold.report.traces
+    );
+    assert_eq!(cold.cache_seeded, 0);
+    assert_eq!(
+        pyrn_runner::TimingHistory::load(&layout.timings_path).collection_reflection,
+        std::collections::BTreeSet::from(["test_schema.py".to_owned()])
+    );
+
+    let reordered = run().await.expect("independent case before shared import");
+    assert_eq!(reordered.report.tests_cached, 0);
+    assert_eq!(reordered.cache_seeded, 1, "{:?}", reordered.report.traces);
+    let warm = run().await.expect("reuse independent case");
+    assert!(
+        warm.report.results.iter().any(|r| {
+            r.nodeid == "test_color.py::test_color" && r.outcome == TestOutcome::Cached
+        })
+    );
+    assert!(
+        warm.report
+            .traces
+            .iter()
+            .any(|trace| { trace.nodeid == "test_schema.py::test_schema" && reflected(trace) })
+    );
+    write_text(
+        &repo.join("color.py"),
+        "def as_hex():\n    return '#ff0000'\n",
+    );
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = float\n");
+    let edited = run().await.expect("edit both dependencies");
+    assert_eq!(edited.report.tests_cached, 0);
+    assert_eq!(edited.report.failed, 2, "{:?}", edited.report.results);
+}
+
+#[tokio::test]
 async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
     let Some(python) = test_python() else {
         return;
@@ -1577,6 +1805,113 @@ def test_rebound(monkeypatch):
         outcome(&edited.report, "test_independent.py::test_independent"),
         TestOutcome::Cached
     );
+}
+
+#[tokio::test]
+async fn passive_encoder_registry_keeps_independent_export_and_tracks_source() {
+    let Some(python) = test_python() else { return };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .status()
+        .expect("check symbol tracing")
+        .success()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    let module = repo.join("encoders.py");
+    let original = r#"def decimal_encoder(value):
+    return float(value)
+
+def status():
+    return "ready"
+
+ENCODERS = {"decimal": decimal_encoder}
+"#;
+    write_text(&module, original);
+    for (name, source) in [
+        (
+            "test_dispatch",
+            r#"from encoders import ENCODERS
+
+def test_dispatch():
+    assert ENCODERS["decimal"](1.5) == 1.5
+"#,
+        ),
+        (
+            "test_status",
+            r#"from encoders import status
+
+def test_status():
+    assert status() == "ready"
+"#,
+        ),
+        (
+            "test_source",
+            r#"import inspect
+from encoders import decimal_encoder
+
+def test_source():
+    lines, first = inspect.getsourcelines(decimal_encoder)
+    assert first == 1
+    assert "return float(value)" in "".join(lines)
+"#,
+        ),
+    ] {
+        write_text(&repo.join(format!("tests/{name}.py")), source);
+    }
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            targets: vec!["tests".to_owned()],
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let check = |report: &pyrn_runner::protocol::RunReport, name: &str, expected| {
+        let nodeid = format!("tests/{name}.py::{name}");
+        let row = report.results.iter().find(|r| r.nodeid == nodeid).unwrap();
+        assert_eq!(row.outcome, expected, "{row:?}");
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.unwrap();
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    let warm = run().await.unwrap();
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+
+    write_text(&module, &format!("\n{original}"));
+    let shifted = run().await.unwrap();
+    check(&shifted.report, "test_source", TestOutcome::Failed);
+    check(&shifted.report, "test_dispatch", TestOutcome::Cached);
+    check(&shifted.report, "test_status", TestOutcome::Cached);
+
+    write_text(&module, &original.replace("float(value)", "int(value)"));
+    let edited = run().await.unwrap();
+    check(&edited.report, "test_source", TestOutcome::Failed);
+    check(&edited.report, "test_dispatch", TestOutcome::Failed);
+    check(&edited.report, "test_status", TestOutcome::Cached);
+
+    write_text(&module, &original.replace("ready", "changed"));
+    let changed = run().await.unwrap();
+    check(&changed.report, "test_status", TestOutcome::Failed);
 }
 
 #[tokio::test]
@@ -5206,6 +5541,137 @@ def test_distribution_absent():
         );
     }
     assert_eq!(outcome(&changed.report, independent), TestOutcome::Cached);
+}
+
+#[tokio::test]
+async fn metadata_inventory_separates_memoized_lookups_from_content_reads() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 15)"])
+        .output()
+        .expect("check reviewed metadata interpreter")
+        .status
+        .success()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    write_text(&repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n");
+    write_text(&repo.join(".gitignore"), "*.ignored\n");
+    write_text(&repo.join("metadata_root/indexed.txt"), "original");
+    let lookup = r#"from importlib.metadata import DistributionFinder, MetadataPathFinder
+from pathlib import Path
+import os
+
+
+def test_inventory():
+    directory = str(Path.cwd() / ''.join(('metadata', '_root')))
+    context = DistributionFinder.Context(name='inventory-control', path=[directory])
+    assert list(MetadataPathFinder.find_distributions(context)) == []
+"#;
+    for file in ["test_01_inventory.py", "test_02_inventory.py"] {
+        write_text(&repo.join("tests").join(file), lookup);
+    }
+    write_text(
+        &repo.join("tests/test_mixed.py"),
+        &format!("{lookup}    assert 'indexed.txt' in os.listdir(directory)\n"),
+    );
+    write_text(
+        &repo.join("tests/test_content.py"),
+        "from pathlib import Path\n\ndef test_content():\n    assert Path('metadata_root/indexed.txt').read_text() == 'original'\n",
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    env.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            targets: vec!["tests".to_owned()],
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let consumers = [
+        "tests/test_01_inventory.py::test_inventory",
+        "tests/test_02_inventory.py::test_inventory",
+    ];
+    let mixed = "tests/test_mixed.py::test_inventory";
+    let content = "tests/test_content.py::test_content";
+    let outcome = |report: &pyrn_runner::protocol::RunReport, nodeid: &str| {
+        report
+            .results
+            .iter()
+            .find(|row| row.nodeid == nodeid)
+            .expect(nodeid)
+            .outcome
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.expect("collect directory observations");
+    assert_eq!(cold.report.passed, 4, "{:?}", cold.report.results);
+    assert_eq!(cold.report.worker_restarts, 0);
+    for consumer in consumers.into_iter().chain([mixed]) {
+        let trace = cold
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid == consumer)
+            .expect(consumer);
+        assert!(trace.listed_dirs.iter().any(|dir| dir == "metadata_root"));
+        assert_eq!(
+            trace
+                .metadata_inventory_dirs
+                .iter()
+                .any(|dir| dir == "metadata_root"),
+            consumer != mixed,
+            "{trace:?}"
+        );
+    }
+    let seeded = run().await.expect("establish live directory snapshots");
+    assert_eq!(seeded.report.exit_code, 0, "{:?}", seeded.report.results);
+    let warm = run().await.expect("reuse verified results");
+    assert_eq!(warm.report.tests_cached, 4, "{:?}", warm.report.results);
+
+    write_text(&repo.join("metadata_root/indexed.txt"), "edited");
+    let edited = run().await.expect("change only file contents");
+    assert_eq!(outcome(&edited.report, content), TestOutcome::Failed);
+    assert_eq!(outcome(&edited.report, mixed), TestOutcome::Passed);
+    for consumer in consumers {
+        assert_eq!(
+            outcome(&edited.report, consumer),
+            TestOutcome::Cached,
+            "{:?}",
+            edited.report.results
+        );
+    }
+
+    write_text(&repo.join("metadata_root/added.ignored"), "");
+    let added = run().await.expect("add a non-distribution file");
+    for consumer in consumers {
+        assert_eq!(outcome(&added.report, consumer), TestOutcome::Passed);
+    }
+    let warm = run().await.expect("reuse results for the new inventory");
+    for consumer in consumers {
+        assert_eq!(outcome(&warm.report, consumer), TestOutcome::Cached);
+    }
+    fs::create_dir(repo.join("metadata_root/inventory_control-1.0.dist-info")).unwrap();
+    let changed = run().await.expect("add matching distribution");
+    for consumer in consumers.into_iter().chain([mixed]) {
+        assert_eq!(outcome(&changed.report, consumer), TestOutcome::Failed);
+    }
 }
 
 #[tokio::test]
@@ -8970,6 +9436,42 @@ def test_requires_evaluation():
 "#,
     );
     write_text(
+        &repo.join("tests/test_function_dict.py"),
+        r#"import inspect
+import pytest
+from app.annotation_type import Annotation
+
+
+def make_target(kind):
+    calls = []
+
+    class Attributes(dict):
+        def items(self):
+            calls.append("items")
+            return super().items()
+
+    def endpoint() -> int:
+        return 42
+
+    if kind != "hook":
+        endpoint.__dict__ = Attributes()
+    if kind != "custom":
+        endpoint.__signature__ = inspect.Signature(return_annotation=Annotation)
+    return endpoint, calls
+
+
+@pytest.mark.parametrize("kind", ["custom", "hook", "both"])
+def test_namespace(kind):
+    target, calls = make_target(kind)
+    info = inspect.signature(target, eval_str=True)
+    assert calls == []
+    if kind == "custom":
+        assert info.return_annotation is int
+    else:
+        assert info.return_annotation.expected is True
+"#,
+    );
+    write_text(
         &repo.join("tests/test_custom_lookup.py"),
         r#"import inspect
 
@@ -9087,10 +9589,26 @@ def test_custom_timer():
         outcomes["tests/test_annotation.py::test_resolved"],
         TestOutcome::Cached
     );
-    assert_eq!(
-        outcomes["tests/test_string.py::test_requires_evaluation"],
-        TestOutcome::Passed
-    );
+    for nodeid in [
+        "tests/test_string.py::test_requires_evaluation",
+        "tests/test_function_dict.py::test_namespace[custom]",
+        "tests/test_function_dict.py::test_namespace[hook]",
+        "tests/test_function_dict.py::test_namespace[both]",
+    ] {
+        assert_eq!(outcomes[nodeid], TestOutcome::Passed);
+        let symbol = nodeid.split('[').next().unwrap();
+        let reason = format!("dynamic:reflect_line:{symbol}");
+        for report in [&cold.report, &warm.report] {
+            assert!(
+                report
+                    .traces
+                    .iter()
+                    .any(|t| t.nodeid == nodeid && t.taint_reasons.contains(&reason)),
+                "missing signature fallback for {nodeid}: {:?}",
+                report.traces
+            );
+        }
+    }
     let custom_lookups: Vec<_> = warm
         .report
         .traces
@@ -9139,6 +9657,14 @@ def test_custom_timer():
     assert_eq!(
         outcomes["tests/test_annotation.py::test_resolved"],
         TestOutcome::Failed
+    );
+    for kind in ["hook", "both"] {
+        let nodeid = format!("tests/test_function_dict.py::test_namespace[{kind}]");
+        assert_eq!(outcomes[nodeid.as_str()], TestOutcome::Failed);
+    }
+    assert_eq!(
+        outcomes["tests/test_function_dict.py::test_namespace[custom]"],
+        TestOutcome::Passed
     );
     assert_eq!(
         outcomes["tests/test_independent.py::test_independent"],

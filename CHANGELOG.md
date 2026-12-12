@@ -10,6 +10,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- **Windows crash reports** include the worker PID and any exit code observed after a
+  connection failure, before the supervisor starts cleanup.
+  [Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)
 - **Trace exports** can omit environment dependency names with `--redact-trace-env`.
   Replaying an affected record requires a fresh test run. The private cache continues
   to track environment dependencies.
@@ -23,15 +26,27 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- **Verify caching** gives a stopping AnyIO worker a chance to exit before checking
+  session hooks with explicitly disabled inline-snapshot.
+  [Five FastAPI comparisons](docs/benchmarks.md#fastapi-on-12-linux-cores)
+  · [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)
 - **Strict cache keys** can retain a verified test result after a sibling test's data file
   changes. Shared fixture inputs, collection reads and directory consumers stay protected.
   [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
+- **Strict cache keys** can preserve independent results for literal class attribute
+  reads and simple exports alongside a dictionary of functions. Source readers and
+  eager calls still depend on the observed code.
+  [Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
+  · [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
 - **Verify CAS** does less work when loading and storing dependency traces.
   It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
   Dependency analysis ends its initial symbol walk once an observer requires a file-level walk.
   [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
+- **Strict Verify scheduling** remembers which test files triggered reflection in shared
+  imports during collection. Later runs can collect independent tests on other workers.
+  [Pydantic collection and reuse](https://github.com/dariuszpanas/pyrn/issues/312)
 - **Test impact analysis** tracks individual files when a nested directory helper is used
   only for direct, literal file reads. Edits to sibling files can now reuse cached results.
   [Local path helpers](https://github.com/dariuszpanas/pyrn/issues/414)
@@ -39,6 +54,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   encoded JSON in a temporary file to reduce peak process memory.
   [Report performance](https://github.com/dariuszpanas/pyrn/issues/309)
   · [Large report memory](https://github.com/dariuszpanas/pyrn/issues/372)
+- **Warm scheduling** uses historical durations to spread slower functions across workers
+  in eligible sharded files. Shared fixture and lifecycle restrictions still apply.
+  [FastAPI telemetry scheduling](https://github.com/dariuszpanas/pyrn/issues/322)
 
 ### Fixed
 
@@ -72,6 +90,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **Memoized Python metadata lookups** retain their repository directory dependencies when a
   worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
   [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
+- **Empty metadata lookups** can keep their cached results after a content edit inside
+  a verified directory. Membership changes and direct reads still invalidate their consumers.
+  [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
 - **Verify metadata lookups** can reuse passing results when a test replaces a declared
   output at the checkout root. This requires a verified absence of distribution metadata
   throughout the run. Ordinary directory listings still use the full inventory.
@@ -110,6 +131,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   Verify keeps enabled and disabled results in separate cache partitions. The first run
   after upgrading repopulates the result cache.
   [Daemon fixture sharding](https://github.com/dariuszpanas/pyrn/issues/391)
+- **Package fixture discovery** keeps independent tests separate when a package conftest
+  imports a simple FastAPI or Typer application. Real package fixtures still share setup
+  and teardown.
+  [Application imports](https://github.com/dariuszpanas/pyrn/issues/424)
 - **Async test affinity** keeps shared async fixture lifetimes together when Python declarations
   use tabs, repeated whitespace, or explicit line continuations.
   [Async fixture issue](https://github.com/dariuszpanas/pyrn/issues/370)
@@ -132,6 +157,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
   with resolved annotations in a single-threaded worker or during collection with observed Trio waits.
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
+  Signature checks also skip cache reuse for custom function dictionaries without
+  invoking their `items()` methods.
   Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
   the taint when the worker observes a registered garbage collection callback. The
   reflection policy starts a fresh runtime cache partition so earlier passes are verified again.

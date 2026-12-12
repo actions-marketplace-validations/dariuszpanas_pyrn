@@ -31,6 +31,42 @@ whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to
     Packages with independent lifecycles can run in parallel.
     [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 
+### Application imports in package conftests
+
+`pyrn plan` reports dependency impact. During `pyrn run`, discovery can bring in
+additional tests that share a package fixture's setup and teardown. This also applies
+when a package's `conftest.py` imports code that might register fixtures dynamically.
+
+!!! note "Unreleased"
+    The simple application patterns below and the [external import setting](configuration.md#external-imports-in-package-conftests)
+    apply to worker grouping. For a broad `pyrn plan` selection, investigate
+    [shared imports and runtime reads](tia.md#when-a-shared-import-selects-most-of-the-suite).
+
+For example, a package conftest may import `app` from a module like this one.
+
+```python
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/health")
+async def health():
+    return "ready"
+```
+
+Pyrn recognizes a single `FastAPI()` or `Typer()` instance constructed without
+arguments, followed by handlers registered with `@app.get("/literal")` or
+`@app.command()`. Handler signatures may use built-in scalar types and literal defaults.
+These registrations alone do not require a shared pytest package lifetime.
+The check assumes the standard framework implementations and a small set of
+ordinary imports. Project-local replacements, executable package initializers,
+unknown decorators and additional import-time behavior can still require grouping.
+
+If importing a more complex application at collection time is unnecessary, a fixture
+can import it when the fixture first runs. Check that delaying startup preserves the
+application's behavior. This keeps tests that never request the fixture independent
+of its import-time setup.
+
 ## Completion hooks and warm runs
 
 Project and third-party `pytest_sessionfinish` and `pytest_terminal_summary` hooks must complete
@@ -90,6 +126,19 @@ Worker allocation differs by mode:
 
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
 
+One-shot strict Verify runs with symbol tracing can learn which test files caused
+reflection in shared imports during collection. Pyrn records the file paths with its
+local timings. On a later run it prefers to group those collections on a share of the
+available workers based on their estimated duration. A single worker prefers other
+files first. This preference applies to the hermetic queue without SQLite work.
+Failed-first scheduling, worker compatibility and warm module affinity still take
+priority. Workers can take other compatible work as the queues empty.
+
+An independent test that inherited a reflection warning still has to run again and
+produce a clean trace before it can be reused. The scheduling history provides no
+evidence for cache eligibility.
+[Pydantic collection and reuse](https://github.com/dariuszpanas/pyrn/issues/312)
+
 1. **Historical EWMA timing (`timings.json`)**:
    - Stored outside the repository at `<cache_dir>/<role>/<project_fp>/timings.json` (updated atomically after every run with `0.6 * old + 0.4 * new`). Per-nodeid durations (`test_ms[nodeid]`) update on every executed test, while whole-file EWMA durations (`file_ms[file]`) update **only** on unfiltered whole-file executions (excluding single-nodeid selectors, `-k`, `-m`, `--deselect`, `--lf`, partial CAS skip-lists, collection errors, and `--maxfail` early aborts) so targeted smoke runs never collapse subsequent `-w auto` pool sizing or heavy-file sharding.
    - When no historical timing exists for a file, `estimate_file_ms` uses static `@pytest.mark.parametrize` cardinality and class-method estimation honoring configured `python_functions` and `python_classes` (`estimated_tests * per_test_ms + line_count * 0.08`, floor `15.0 ms`), with `per_test_ms = 1.5` (`hermetic`), `22.0` (`sqlite_django`), or `500.0` (`serial_external`).
@@ -99,6 +148,13 @@ Worker allocation differs by mode:
      or a computed override that could select package scope stay together under their package
      ancestors.
    - `max_shards = clamp(workers, 2, 32)`.
+   - For eligible whole files of plain functions, the Unreleased scheduler estimates the cost of
+     each position from source order, historical parameter counts and mean durations. It sends
+     the same assignment to every worker if the predicted longest shard improves by more than
+     5%. The assignment preserves collection order inside each shard. If the collected count
+     changes, workers use the ordinary split. A plugin that reorders collection can affect the
+     estimate. Fixture and lifecycle checks still decide whether the file can split.
+     [FastAPI telemetry scheduling](https://github.com/dariuszpanas/pyrn/issues/322)
    - **Warm runs (measured history)**: shard any stateless tail straggler exceeding `max(worker_share_ms * 1.15, 450 ms)` into target shards around `max(worker_share_ms * 0.6, 180 ms)` (bounded by `item_count / 2` and `max_shards`), removing the old `3,000 ms` floor.
    - **Cold runs (no history yet)**: proactively shard stateless heavy parametrized or class-method files even in small `< 6`-file suites (no `file_count >= 6` cliff), avoid over-sharding balanced suites (`file_count >= workers * 4`), and fall back to lane-specific duration/line-count thresholds (`sqlite_django`: `>= 1,500 ms` / `1,200` lines -> `2`, `>= 3,000 ms` / `2,500` lines -> `4`, `>= 12,000 ms` -> `max_shards`; `hermetic`: `>= 1,800 ms` / `1,800` lines -> `2`, `>= 4,000 ms` / `3,500` lines -> `4`, `>= 12,000 ms` -> `max_shards`).
    - Inside workers, `_select_shard` groups contiguous `(module, cls)` items and greedily balances group sizes across shard buckets while splitting oversized stateless classes evenly across shards (keeping classes with `scope="class"` fixtures intact), preserving 100% disjoint coverage.

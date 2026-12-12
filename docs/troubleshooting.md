@@ -66,15 +66,16 @@ finalization can prevent reuse. [Cache eligibility rules](caching.md#what-a-cach
 
 In inline-snapshot 0.37.0, `--inline-snapshot=disable` leaves the plugin's session hook registered.
 For a run that can omit snapshot reporting, compare with `-p no:inline_snapshot` in the pytest
-arguments after `--`. Check case outcomes and elapsed time before keeping that profile. In the
-unreleased FastAPI comparison, excluding the plugin recovered warm cache hits. The profile with
-the plugin loaded in disable mode finished sooner.
-[FastAPI plugin comparison](https://github.com/dariuszpanas/pyrn/pull/275)
+arguments after `--`. Check case outcomes and elapsed time before keeping that profile.
+Excluding a plugin can also change fixture availability or test behavior.
 
 !!! note "Unreleased"
     Verify can reuse results with the verified inline-snapshot 0.37.0 implementation on CPython
     3.12 when you explicitly pass `--inline-snapshot=disable`. CI's implicit disable mode
     can still print a diagnostic at session finish and keeps the full-execution requirement.
+    Check `session_finalization_required` on the **cold** run. A value of `true` can prevent
+    seeding even if the next run reports `false`. A live AnyIO worker can cause this.
+    [Linux FastAPI measurements](benchmarks.md#fastapi-on-12-linux-cores) ·
     [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
     · [Native Windows comparison](https://github.com/dariuszpanas/pyrn/pull/296)
 
@@ -82,6 +83,22 @@ On Windows, pytest-timeout's background timer can contribute to `dynamic:reflect
 taints on calls to `inspect.signature`. The Unreleased build verifies stock timers
 that stay parked during a resolved signature read.
 [FastAPI timer comparison](https://github.com/dariuszpanas/pyrn/pull/298)
+
+### Investigating Windows worker exits
+
+If the supervisor reports EOF or a connection reset, check the crashed case's
+`longrepr` in the detailed report. On Windows the Unreleased build records the worker
+PID and waits up to 250 ms for its exit status before cleanup. A reported exit code
+belongs to the worker. If the process is still running, the diagnostic says that no
+exit was observed. A reset alone cannot identify a timeout.
+
+In repeated FastAPI runs both pyrn and pytest-xdist encountered stalled asyncio
+loopback setup. Stack captures showed pytest-timeout ending the affected workers.
+For a repeat comparison, run each command separately, allow loopback connections in
+`TIME_WAIT` to drain between commands, and keep that wait outside the measured run.
+Compare the collected outcomes and worker restarts before using elapsed times.
+Record telemetry subprocess timeouts separately unless the stack captures link them.
+[Windows FastAPI investigation](https://github.com/dariuszpanas/pyrn/issues/259)
 
 In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
 restored parallelism with `-p no:devtools`. The WSL 2 diagnostic also passed `-p no:memray`.
@@ -224,7 +241,8 @@ at collection time via `pytest_generate_tests`.
    observed uncached base nodeids.
 
 If a dynamically generated test file still misses TIA selection, verify it matches `testpaths` and
-`python_files` in `pyrn doctor --repo .`, or run with `--trace` once to record dynamic edges.
+`python_files` in `pyrn doctor --repo .`. For a standalone plan, save a trace before editing
+and pass it back with `--trace-in`. [Baseline and plan commands](tia.md#when-a-shared-import-selects-most-of-the-suite)
 
 ## Debugging with `--no-fast-path`, `--no-sqlite-template`, and `--no-shard-heavy`
 
