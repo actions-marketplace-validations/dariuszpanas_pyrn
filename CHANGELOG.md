@@ -44,9 +44,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
-- **Strict Verify scheduling** remembers which test files triggered reflection in shared
-  imports during collection. Later runs can collect independent tests on other workers.
-  [Pydantic collection and reuse](https://github.com/dariuszpanas/pyrn/issues/312)
+- **Strict Verify scheduling** separates small test files that may trigger reflection
+  during collection from other small files before the first run. Later runs use
+  observations saved with the local timings. The usual cache checks still apply.
+  [Pydantic collection](https://github.com/dariuszpanas/pyrn/issues/312) ·
+  [FastAPI signatures](https://github.com/dariuszpanas/pyrn/issues/317)
 - **Test impact analysis** tracks individual files when a nested directory helper is used
   only for direct, literal file reads. Edits to sibling files can now reuse cached results.
   [Local path helpers](https://github.com/dariuszpanas/pyrn/issues/414)
@@ -60,6 +62,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- **Heavy-file sharding** keeps a module together by default when it registers a
+  module fixture through an alias of `pytest.register_fixture`. Previously, setup
+  and teardown could run once per shard.
+  [Fixture registration aliases](https://github.com/dariuszpanas/pyrn/issues/438)
 - **Windows uv self-update** keeps the installed executable in place when `uv` is missing
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
@@ -91,7 +97,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
   [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
 - **Empty metadata lookups** can keep their cached results after a content edit inside
-  a verified directory. Membership changes and direct reads still invalidate their consumers.
+  a verified directory, even when stock Python and pytest also scan it during collection
+  on Linux with CPython 3.12.15 and pytest 9.1.1. Membership changes and direct reads
+  still invalidate their consumers.
   [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
 - **Verify metadata lookups** can reuse passing results when a test replaces a declared
   output at the checkout root. This requires a verified absence of distribution metadata
@@ -100,6 +108,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **FastAPI endpoint contexts** require an observed source lookup before Verify reuses the
   reader's result. Moving the endpoint to another line invalidates that result.
   [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
+- **FastAPI traces** flag a memoized file, line number or function name that disagrees
+  with the current endpoint. The diagnostic leaves FastAPI's return value unchanged.
+  [Endpoint memo mismatches](https://github.com/dariuszpanas/pyrn/issues/434)
 
 - **Python startup inputs** invalidate Verify cache results when an indexed file could affect
   `sitecustomize` or `usercustomize` before tracing begins.

@@ -126,11 +126,40 @@ Worker allocation differs by mode:
 
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
 
-One-shot strict Verify runs with symbol tracing can learn which test files caused
-reflection in shared imports during collection. Pyrn records the file paths with its
-local timings. On a later run it prefers to group those collections on a share of the
-available workers based on their estimated duration. A single worker prefers other
-files first. This preference applies to the hermetic queue without SQLite work.
+When a test module registers a fixture during collection, discovery follows imports
+such as `from pytest import register_fixture as attach` and simple assignments such
+as `attach = pytest.register_fixture`. A module scope, a computed scope, or unpacked
+keyword arguments keep the file together by default. A literal `scope="function"`
+allows sharding if the other checks pass. These checks apply to imperative calls
+and leave the rules for plugin hooks and fixture decorators unchanged.
+
+When pytest collects a batch, it imports every file before running the first test.
+If importing a schema evaluates a forward reference, every test in the batch can
+inherit the resulting reflection warning. The same worker can also carry the
+import into later batches.
+
+One-shot strict Verify runs with symbol tracing use the parsed project to identify
+likely sources of reflection before batching small files. In projects with
+reflection sites, the scheduler looks for the following patterns in files without
+timing history.
+
+- A test file or a module it imports directly calls its own reflective helper
+  in a top-level expression or assignment. Storing that helper in a list
+  does not count as a call.
+- A decorated function passes a name to a call in a parameter default or annotation,
+  as in `def endpoint(user=Depends(current_user))`. The decorator may inspect the
+  signature of `current_user`.
+
+These hints let pytest collect a test that imports a schema with a module-level
+type lookup separately from a small test of a color formatter. Small untimed
+units with these hints run later. Long, sharded and grouped units keep their
+usual priority. A base class alone does not trigger this preference.
+
+Pyrn records actual collection warnings with its local timings. A warning in a batch
+can apply to all files in that batch. For files with timings, scheduling uses those
+observations. Workers prefer different groups based on their share of the estimated
+duration. A single worker prefers other files first. This preference applies to
+the hermetic queue without SQLite work.
 Failed-first scheduling, worker compatibility and warm module affinity still take
 priority. Workers can take other compatible work as the queues empty.
 

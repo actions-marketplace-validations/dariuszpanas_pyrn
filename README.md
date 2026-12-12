@@ -12,6 +12,7 @@
    - Pure-Rust Python AST parsing (`ruff_python_parser 0.0.23` + `rayon`) with symbol-level diffs (`def`/`class` granularity), fixture-scoped `conftest.py` resolution, Django settings/migration/template rules, and fail-closed `FullVerified` fallback (`UnknownPathPolicy::Full`).
    - Compiles cleanly with **`--no-default-features`** (zero subprocesses, zero SQLite/C FFI, zero filesystem walking) so host tools and CI services can [embed `pyrn-core`](https://dariuszpanas.github.io/pyrn/embedding.html) directly over in-memory or virtual repository trees via `TreeSource` and `plan_python_tests`.
 2. **[Role-Segregated BLAKE3 Content-Addressed Test Cache](https://dariuszpanas.github.io/pyrn/caching.html) (`CasTestCache`)**:
+   - In Unreleased, strict Verify can preserve an empty package metadata lookup after a file edit even when Python and pytest scan the same directory. This requires verified stock scans on Linux with CPython 3.12.15 and pytest 9.1.1. File readers still rerun.
    - Multi-process ACID SQLite WAL cache keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`), incorporating static and dynamic `os.environ` reads (`DJANGO_*` allowlist + runtime proxy) and PEP 669 `sys.monitoring` + PEP 578 audit traces.
    - Strictly segregated by `SlotRole::{Agent, Verify}`: failed, skipped, errored, or tainted tests are never cached, interactive `agent` entries never bleed into clean `verify` runs, and cached entries/hits (`tests_cached`) are counted per static AST base nodeid (a parametrized test function counts as `1` hit rather than `N` expanded pytest items).
 3. **[Isolated Warm Execution Engine & SQLite Template Cloning](https://dariuszpanas.github.io/pyrn/execution-engine.html) (`crates/pyrn-runner`)**:
@@ -26,10 +27,16 @@ The [benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html) compa
 published release and an Unreleased build on five public suites using 16 physical cores on Windows.
 It also reports separate Linux measurements.
 
-In [five FastAPI comparisons on 12 physical cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-on-12-linux-cores),
-the Unreleased build reused 844–981 passing cases on the first warm run. All 5,222
-outcomes matched pytest-xdist. Warm runs took longer than on the earlier build with
-zero hits. Check both elapsed time and reuse when evaluating your own suite.
+In [three fresh-cache comparisons on 12 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#collection-order-on-12-linux-cores),
+the Unreleased build reused 1,408–1,477 of 5,222 FastAPI cases on the first warm run,
+up from 763–854. Pydantic reused fewer cases on average. All outcomes matched
+pytest-xdist. Neither suite showed a consistent speedup.
+
+[Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
+can separate small files during collection when importing a schema or registering
+a handler may trigger reflection. Check both elapsed time and reuse on your suite.
+By default, Pyrn also keeps a file on one worker when it registers a module fixture
+through an alias of `pytest.register_fixture`, so setup and teardown run once.
 
 ## Documentation
 

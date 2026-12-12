@@ -93,6 +93,15 @@ selected tests execute without result reuse.
     Direct file reads and static dependencies still count.
     [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
 
+    On Linux with CPython 3.12.15 and pytest 9.1.1, the importer and pytest can also
+    scan that directory during collection. Verify checks that the standard Python
+    file finder and pytest directory collector completed their scans of the same path.
+    For example, editing a JSON file under `tests/static/` can preserve a result that
+    depends only on an empty distribution lookup in `tests/`. A test that reads the
+    JSON file still runs. Project listings, replacement collectors, unverified hooks
+    and interrupted scans keep the broader dependency. A scan alone never establishes
+    an empty distribution lookup.
+
     A worker can reuse an empty distribution lookup while another test replaces a declared
     root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
     tracing on CPython 3.12.15. The worker must observe the standard library build and reuse
@@ -117,6 +126,17 @@ selected tests execute without result reuse.
     receives a memoized context runs again until Verify observes its own lookup. Moving the
     endpoint to another line invalidates the existing source-dependent result.
     [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
+
+    If a trace includes `dynamic:endpoint_context_memo_mismatch`, FastAPI returned a
+    cached file, line number or function name that disagrees with the current endpoint.
+    This can happen when Python reuses a function's object ID. PyRN leaves the returned
+    context unchanged and keeps the test result out of the cache.
+
+    To check whether a previous test left stale state, run the affected test alone in
+    a fresh process, for example `pyrn run --role verify tests/test_api.py::test_route`.
+    Compare it with `python -m pytest tests/test_api.py::test_route`. Use a separate
+    command per test because even a cold run with `-w 1` shares a worker across tests.
+    [FastAPI memo diagnostics](https://github.com/dariuszpanas/pyrn/issues/434)
 
     Verify confirms audit event delivery before persisting a worker's passing results.
     If a startup hook prevents registration, the worker still runs the tests and
