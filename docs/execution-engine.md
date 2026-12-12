@@ -215,15 +215,23 @@ evidence for cache eligibility.
     other importer. Failed-first work disables the independent start.
     Files using a repeated subprocess helper keep their separate preference.
 
+    With room before the last worker slot, Verify can start one existing
+    batch early too. More than half of its files must each import names
+    directly from a single project module whose only project dependencies,
+    if any, are empty package initializers. A reference from a documentation
+    script does not disqualify that module. The batch keeps its membership,
+    collection order and fixture scopes.
+
     The scheduler then considers the file with the longest estimate among
     those using a repeated subprocess helper. If it would start later, it
     gets the last place in the initial group of workers.
     Failed-first priority and worker affinity still apply.
 
     Only whole, unsharded files in the hermetic queue qualify. The scheduler
-    skips batches, package fixture groups, declared worker groups and files
-    deferred for reflection. SQLite work or existing timings disable both preferences.
-    [FastAPI telemetry measurements](benchmarks.md#fastapi-telemetry-on-a-cold-run)
+    skips package fixture groups, declared worker groups and files deferred
+    for reflection. SQLite work or existing timings disable these preferences.
+    A start preference never authorizes reuse. For example, changing a helper
+    still invalidates a test that imports it.
 
 1. **Historical EWMA timing (`timings.json`)**:
    - Stored outside the repository at `<cache_dir>/<role>/<project_fp>/timings.json` (updated atomically after every run with `0.6 * old + 0.4 * new`). Per-nodeid durations (`test_ms[nodeid]`) update on every executed test, while whole-file EWMA durations (`file_ms[file]`) update **only** on unfiltered whole-file executions (excluding single-nodeid selectors, `-k`, `-m`, `--deselect`, `--lf`, partial CAS skip-lists, collection errors, and `--maxfail` early aborts) so targeted smoke runs never collapse subsequent `-w auto` pool sizing or heavy-file sharding.
