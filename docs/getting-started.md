@@ -148,15 +148,22 @@ Target specific paths, pytest markers, or keyword filters just like `pytest`:
 pyrn run --repo . -w auto -m "not slow" -k "auth" tests/unit/
 ```
 
-Extra pytest flags can be forwarded after `--`:
+Use PyRN's `--maxfail` option to stop after a fixed number of failures.
+Pass extra pytest options after `--`.
 
 ```sh
-pyrn run --repo . -w auto tests/unit/ -- --maxfail=3
+pyrn run --maxfail 3 tests/unit/ -- -p no:doctest
 ```
 
-Every `pyrn run` prints outcomes, wall/setup/DB-template timings, and a built-in **"Why Was This
-Run Slow?"** breakdown (setup/call/teardown split, worker efficiency, tail skew, and top slowest
-tests and files).
+The default report includes outcomes, wall time and a breakdown of the slowest
+tests and files. Use `--top-slow 0` to omit that list.
+
+!!! note "New in 0.6.0"
+    In an interactive terminal, `pyrn run -v` redraws one line and lists results
+    at the end. Use `pyrn run -v --progress log` to see individual results with
+    timings and percentages as they arrive. The [GitHub Action](github-actions.md#following-long-runs)
+    streams individual results by default.
+    [More progress options](commands.md#following-a-run) · [Changelog](changelog.md#060-2026-12-12)
 
 ### Check pytest plugins on your first run
 
