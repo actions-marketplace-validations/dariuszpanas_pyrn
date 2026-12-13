@@ -582,6 +582,7 @@ pub struct AffinityWorkQueue {
     hermetic: VecDeque<WorkUnit>,
     sqlite_django: VecDeque<WorkUnit>,
     serial_external: VecDeque<WorkUnit>,
+    progress_estimates: HashMap<String, usize>,
     reflection_placement: Option<ReflectionPlacement>,
     pub(crate) observed_collection_reflection: BTreeSet<String>,
     file_conftest_scopes: HashMap<String, FileConftestScope>,
@@ -1174,6 +1175,7 @@ impl AffinityWorkQueue {
             hermetic: VecDeque::from(hermetic_units),
             sqlite_django: VecDeque::from(sqlite_units),
             serial_external: VecDeque::from(serial_units),
+            progress_estimates: HashMap::new(),
             reflection_placement: None,
             observed_collection_reflection: BTreeSet::new(),
             file_conftest_scopes,
@@ -1188,6 +1190,61 @@ impl AffinityWorkQueue {
             allow_module_fixture_sharding,
         };
         (queue, total_hermetic, total_sqlite)
+    }
+
+    /// Start at most one intact unit early, before unrelated imports can taint
+    /// its live assertion checks. An existing offer takes precedence over learning
+    /// inputs for a later run. Never split a batch or displace explicit priority.
+    pub(crate) fn prefer_item_checks(
+        &mut self,
+        checks: &BTreeMap<String, String>,
+        workers: usize,
+        worker_args: &[String],
+    ) {
+        if workers < 2
+            || self.hermetic.len() <= workers
+            || worker_pytest_args_have_item_filter(worker_args)
+            || worker_pytest_args_maxfail(worker_args).is_some()
+        {
+            return;
+        }
+        let mut files = BTreeMap::new();
+        for (node, check) in checks {
+            if let Some((path, _)) = node.split_once("::") {
+                *files.entry(path).or_insert(false) |= check != "capture";
+            }
+        }
+        let units = self.hermetic.make_contiguous();
+        let start = units.partition_point(|u| u.priority);
+        if start >= workers {
+            return;
+        }
+        let best = units[start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                unit.shard_total == 1
+                    && unit.explicit_nodeids.is_none()
+                    && unit.exclude_nodeids.is_none()
+                    && unit.speculative_custom_paths.is_empty()
+                    && unit.paths.iter().all(|file| {
+                        !self.package_fixture_files.contains(file)
+                            && !self.worker_group_files.contains(file)
+                    })
+            })
+            .filter_map(|(i, unit)| {
+                let offer = unit
+                    .paths
+                    .iter()
+                    .filter_map(|p| files.get(p.as_str()))
+                    .max()?;
+                Some((!*offer, i))
+            })
+            .min();
+        if let Some((_, i)) = best {
+            units[start..=start + i].rotate_right(1);
+            units[start].priority = true;
+        }
     }
 
     /// Before timings exist, protect a fresh start for an independent helper
@@ -1317,6 +1374,32 @@ impl AffinityWorkQueue {
             workers,
             partial_bypasses: HashMap::new(),
         });
+    }
+
+    /// Snapshot only the selected work. Collection replaces these display-only
+    /// counts with real item counts, including any parameter expansion.
+    pub(crate) fn prepare_progress_estimates(&mut self, files: &[DiscoveredFile]) {
+        let counts: HashMap<_, _> = files
+            .iter()
+            .map(|file| (file.rel_path.as_str(), file.estimated_tests.max(1)))
+            .collect();
+        let mut estimates = HashMap::with_capacity(self.remaining());
+        for unit in self
+            .hermetic
+            .iter()
+            .chain(&self.sqlite_django)
+            .chain(&self.serial_external)
+        {
+            estimates.insert(
+                unit.unit_id.clone(),
+                estimate_unit_tests(unit, &counts).max(1),
+            );
+        }
+        self.progress_estimates = estimates;
+    }
+
+    pub(crate) fn take_progress_estimates(&mut self) -> HashMap<String, usize> {
+        std::mem::take(&mut self.progress_estimates)
     }
 
     /// Snapshot the bounded scheduling diagnostics captured when this queue was constructed.
@@ -1849,6 +1932,46 @@ impl AffinityWorkQueue {
     pub fn has_serial_external(&self) -> bool {
         !self.serial_external.is_empty()
     }
+}
+
+fn estimate_unit_tests(unit: &WorkUnit, counts: &HashMap<&str, usize>) -> usize {
+    let file_count = |path: &str| counts.get(path).copied().unwrap_or(1);
+    let exclusions = unit.exclude_nodeids.as_deref().unwrap_or_default();
+    if let Some(selectors) = &unit.explicit_nodeids {
+        // Explicit shards already contain only their own subset. A package
+        // group can also select an entire sibling file alongside individual IDs.
+        let excluded: HashSet<_> = exclusions.iter().map(String::as_str).collect();
+        let mut skipped = HashMap::<&str, usize>::new();
+        for nodeid in &excluded {
+            if let Some((path, _)) = nodeid.split_once("::") {
+                *skipped.entry(path).or_default() += 1;
+            }
+        }
+        return selectors
+            .iter()
+            .map(|id| {
+                if !id.contains("::") {
+                    return file_count(id)
+                        .saturating_sub(skipped.get(id.as_str()).copied().unwrap_or(0));
+                }
+                let hidden = excluded.contains(id.as_str())
+                    || id
+                        .split_once('[')
+                        .is_some_and(|(base, _)| excluded.contains(base));
+                usize::from(!hidden)
+            })
+            .sum();
+    }
+
+    // The worker excludes cache hits before distributing the remaining items.
+    let selected = unit
+        .paths
+        .iter()
+        .map(|path| file_count(path))
+        .sum::<usize>()
+        .saturating_sub(exclusions.len());
+    let shards = unit.shard_total.max(1);
+    selected / shards + usize::from(unit.shard_index < selected % shards)
 }
 
 /// Decide optimal worker split `(hermetic_workers, sqlite_workers)` proportional to estimated work.
@@ -2847,6 +2970,100 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn progress_file(path: &str, lane: ResourceLane, estimated_tests: usize) -> DiscoveredFile {
+        DiscoveredFile {
+            rel_path: path.to_owned(),
+            abs_path: PathBuf::from(path),
+            lane,
+            estimated_tests,
+            line_count: 100,
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        }
+    }
+
+    #[test]
+    fn progress_estimates_cover_all_lanes_and_partition_after_exclusions() {
+        let files = [
+            progress_file("test_big.py", ResourceLane::Hermetic, 101),
+            progress_file("test_db.py", ResourceLane::SqliteDjango, 4),
+            progress_file("test_custom.py", ResourceLane::SerialExternal, 0),
+            progress_file("test_unselected.py", ResourceLane::Hermetic, 250),
+        ];
+        let exclusions = BTreeMap::from([(
+            "test_big.py".into(),
+            vec!["test_big.py::test_a".into(), "test_big.py::test_b".into()],
+        )]);
+        let (mut queue, _, _) = AffinityWorkQueue::build(
+            &files[..3],
+            &TimingHistory::default(),
+            8,
+            true,
+            None,
+            Some(&exclusions),
+        );
+        assert!(queue.hermetic.len() > 1);
+        assert!(queue.take_progress_estimates().is_empty());
+        queue.prepare_progress_estimates(&files);
+        let estimates = queue.take_progress_estimates();
+        assert_eq!(estimates.len(), queue.remaining());
+        assert_eq!(
+            queue
+                .hermetic
+                .iter()
+                .map(|unit| estimates[&unit.unit_id])
+                .sum::<usize>(),
+            99
+        );
+        assert_eq!(estimates[&queue.sqlite_django[0].unit_id], 4);
+        assert_eq!(estimates[&queue.serial_external[0].unit_id], 1);
+        assert!(queue.take_progress_estimates().is_empty());
+    }
+
+    #[test]
+    fn progress_estimate_handles_explicit_ids_and_whole_package_siblings() {
+        let mut files = [
+            progress_file("pkg/test_one.py", ResourceLane::Hermetic, 50),
+            progress_file("pkg/test_two.py", ResourceLane::Hermetic, 7),
+        ];
+        for file in &mut files {
+            file.package_fixture_roots.push("pkg".into());
+        }
+        let selected = BTreeMap::from([(
+            "pkg/test_one.py".into(),
+            vec![
+                "pkg/test_one.py::test_a[1]".into(),
+                "pkg/test_one.py::test_b".into(),
+            ],
+        )]);
+        let exclusions = BTreeMap::from([
+            (
+                "pkg/test_one.py".into(),
+                vec![
+                    "pkg/test_one.py::test_a".into(),
+                    "pkg/test_one.py::test_other".into(),
+                ],
+            ),
+            (
+                "pkg/test_two.py".into(),
+                vec!["pkg/test_two.py::test_c".into()],
+            ),
+        ]);
+        let (mut queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters(
+            &files,
+            &TimingHistory::default(),
+            4,
+            true,
+            &selected,
+            Some(&exclusions),
+        );
+        queue.prepare_progress_estimates(&files);
+        let estimates = queue.take_progress_estimates();
+        assert_eq!(estimates.len(), 1);
+        assert_eq!(estimates[&queue.hermetic[0].unit_id], 1 + 6);
+    }
+
     #[test]
     fn timed_function_shards_reduce_telemetry_peak_and_respect_affinity() {
         let dir = tempfile::tempdir().unwrap();
@@ -3724,6 +3941,19 @@ mod tests {
         let (mut ordinary, _, _) = AffinityWorkQueue::build(&files, &history, 2, false, None, None);
         ordinary.prefer_collection_reflection(&history, 2);
         assert_eq!(pop(&mut ordinary, 1, &warm, &loaded), a);
+
+        let checks = BTreeMap::from([
+            (format!("{b}::test_capture"), "capture".to_owned()),
+            (format!("{d}::test_offer"), "a".repeat(64)),
+        ]);
+        let mut early = AffinityWorkQueue::build(&files, &history, 2, false, None, None).0;
+        early.hermetic[0].priority = true;
+        early.prefer_item_checks(&checks, 2, &[]);
+        assert_eq!(pop(&mut early, 0, &warm, &loaded), a);
+        assert_eq!(pop(&mut early, 1, &warm, &loaded), d);
+        let mut filtered = AffinityWorkQueue::build(&files, &history, 2, false, None, None).0;
+        filtered.prefer_item_checks(&checks, 2, &["-x".to_owned()]);
+        assert_eq!(pop(&mut filtered, 0, &warm, &loaded), a);
 
         history.collection_reflection = BTreeSet::from([a.clone(), d.clone()]);
         let build = || {

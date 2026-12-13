@@ -10,8 +10,20 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- **Run progress** shows a colored bar on interactive terminals and plain
+  status lines in CI. Use `pyrn run -v --progress log` to see the percentage
+  complete with each test's outcome and duration. Percentages round down
+  to whole numbers. The Action accepts the same `progress` modes, including
+  `off` for a final report only.
+  [#463](https://github.com/dariuszpanas/pyrn/issues/463)
+- **Readable terminal reports** use the available width, wrap long verbose
+  results and group coverage with the summary and diagnostics. Wide coverage
+  tables keep their numeric columns aligned.
+  [#464](https://github.com/dariuszpanas/pyrn/issues/464)
+  [#465](https://github.com/dariuszpanas/pyrn/issues/465)
 - The [benchmark page](docs/benchmarks.md) now shows the current release and
-  the latest measured unreleased build.
+  the latest measured unreleased build, with a comparison of 12 and 24 workers
+  on the same 12-core machine.
 - **Windows crash reports** include the worker PID and any exit code observed after a
   connection failure, before the supervisor starts cleanup.
   [Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)
@@ -94,6 +106,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [FastAPI telemetry scheduling](https://github.com/dariuszpanas/pyrn/issues/322)
 
 ### Fixed
+
+- A Verify fallback no longer counts a passing parameter twice when its pytest
+  ID changes between processes. Earlier failures remain visible.
+  [Alias edit qualification](https://github.com/dariuszpanas/pyrn/issues/308)
 
 - **Verify cache keys** now account for removed parameter variants when
   you rerun a whole file. A partial run keeps the observations for cached

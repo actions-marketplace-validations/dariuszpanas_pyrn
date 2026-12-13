@@ -28,8 +28,9 @@
 
 ## Benchmarks
 
-[See the current release and latest unreleased benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html)
-for cold and warm run times, passing cases reused and pytest-xdist results on public suites.
+[Compare cold and warm runs](https://dariuszpanas.github.io/pyrn/benchmarks.html)
+for the current release and latest measured unreleased build. The Linux results
+show 12 and 24 workers side by side on the same 12-core machine.
 
 ## Documentation
 
@@ -96,6 +97,9 @@ pyrn plan --repo . --base HEAD --tier strict --json
 
 # Fast full run with automatic physical-core + cgroup sizing
 pyrn run --repo . -w auto
+
+# Follow results as they finish, including in CI logs (Unreleased)
+pyrn run --progress log -v
 
 # Unified TIA + CAS cache + warm daemon run with structured receipt & KV metrics
 # Note: `pyrn daemon start` runs in the foreground (start it in a separate terminal; stop via Ctrl-C or `pyrn daemon stop`)
