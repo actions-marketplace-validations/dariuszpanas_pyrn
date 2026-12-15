@@ -105,6 +105,23 @@ The API still owns its locked runtime dependencies. Both members depend on the s
 test hooks. Use `[tool.pyrn.workspace]` and `[tool.pyrn.workspace.members]` when
 placing the same settings in the root `pyproject.toml`.
 
+The root's default development group can also install workspace members.
+Declare each member by its bare distribution name and match it to the workspace
+source in the manifest and lock. For example, in the root `pyproject.toml` use
+
+```toml
+[dependency-groups]
+dev = ["pytest", "company-cli", "company-api"]
+
+[tool.uv.sources]
+company-cli = { workspace = true }
+company-api = { workspace = true }
+```
+
+This keeps pytest shared while allowing a private dependency of `company-cli`
+to change independently. The root group itself stays shared. An extra, marker,
+version constraint or uncertain lock entry keeps the broader selection.
+
 Only enable this when tests and fixtures cannot rely on another member's private
 packages, including through optional imports, environment inspection or startup
 hooks. Declare all globally visible packages in `shared_packages`, including any
@@ -131,8 +148,9 @@ The setting has no effect on actual package fixture lifetimes or xdist group mar
 
 ### External imports in package conftests
 
-When pyrn cannot resolve a named import in a package's `conftest.py`, it keeps the package
-on one worker because the imported object could be a package-scoped autouse fixture. If you
+An unresolved import in a package's `conftest.py` can be a package-scoped autouse fixture.
+[Worker startup](execution-engine.md#django-startup-and-package-scope) can resolve
+this uncertainty for ordinary local imports and classes with third-party bases. If you
 have verified that `from widget_sdk.client import Client as Widget` imports an ordinary class,
 declare its original dotted name in `.pyrn.toml` or under `[tool.pyrn.runner]` in `pyproject.toml`.
 
@@ -141,7 +159,8 @@ declare its original dotted name in `.pyrn.toml` or under `[tool.pyrn.runner]` i
 non_fixture_imports = ["widget_sdk.client.Client"]
 ```
 
-Use exact names, without aliases or globs. Imports resolved in the repository or on
+Use exact names, without aliases or globs. This is a static assertion about external
+imports. Imports resolved in the repository or on
 `PYTHONPATH`, relative imports, wildcards, plugins, and other fixture bindings still receive
 their usual checks. This setting affects package grouping only. Recheck the declaration
 after dependency upgrades. Declaring a real package fixture could cause it to run once per

@@ -133,6 +133,42 @@ Reading a worker ID never overrides a package fixture, setup hook or unresolved 
 registration. An imported base class can run `__init_subclass__` at import time and
 install a fixture, so unknown bases can also cause grouping.
 
+### Django startup and package scope
+
+PyRN can schedule independent test files on separate workers with this
+`conftest.py` in the project root or in a Python package. No PyRN setting is needed.
+
+```python
+import django
+from django.contrib.auth import get_user_model
+
+django.setup()
+User = get_user_model()
+```
+
+When static discovery cannot tell whether an import, class or helper creates
+a package fixture, PyRN checks the fixtures and conftests loaded by the first
+worker. That worker also runs tests. PyRN does not import the application in a
+separate probe. A warm daemon checks the evidence from its existing workers.
+The check also covers local models, classes with third-party bases and helpers
+that parse worker IDs. No list of their names is required.
+
+PyRN can split a tentative group when the relevant conftests loaded, no package
+fixture appeared and no additional application plugin registered during startup.
+It keeps groups when evidence is missing, including for conftests outside the
+worker's startup path. Explicit worker groups, package setup hooks and
+parametrization that can promote a fixture to package scope still take priority.
+Static impact and cache checks keep their conservative dependencies.
+
+A literal `pytest_plugins` entry for the installed `pytest_django.plugin` uses the
+same fixture dependencies as the plugin loaded with `-p`.
+
+If an independently scheduled unit encounters an unexpected fixture owned by
+a pytest package, the worker reports a setup error before running the fixture.
+This protects against duplicate setup when application startup installs a fixture
+dynamically. A package fixture that pytest attaches to the session still works
+once per worker.
+
 !!! note "Worker groups in 0.6.0"
     Pyrn keeps files that declare the same `xdist_group("name")` on one worker. Static discovery
     recognizes literal markers in decorators, `pytestmark`, and literal parameter lists. It also
@@ -357,7 +393,31 @@ An item qualifies **only** if every conservative check passes:
 
 Any item that fails any check runs through pytest's full `item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)` hook chain with `_WorkerPlugin.pytest_runtest_logreport` collecting `TestReport` and pytest 9 `SubtestReport` instances—preserving `@pytest.mark.filterwarnings`, warning filter isolation, `_reprcompare` assertion diffs, rerun plugin compatibility (while preserving genuine non-rerun failures across multi-attempt runs), teardown error propagation on `skipped`/`xfailed`/`xpassed` items, and `unittest.TestCase.subTest()` / `subtests` failure reporting.
 
+## Pytest warnings
+
+During collection and execution, pytest decides which warnings to ignore, report
+or promote to errors. PyRN shows recorded warnings after the run. It groups
+identical messages by category and source location and shows repeat counts.
+Use `-v` to show more than ten groups. The report retains up to 256 distinct
+records, bounds individual fields and counts additional occurrences it drops.
+
+Use `pyrn run --disable-warnings tests` to show only the count in the terminal.
+For a lasting project preference, add `--disable-warnings` to pytest's `addopts`.
+The `warnings` array in `--json` and `--json-out` still includes the phase, node ID
+when available, location, category, message and count. A warning promoted by
+`filterwarnings = error` or `-W error` can still fail startup, collection or a test.
+Use a targeted pytest filter for a known warning if needed. Review warning
+messages before sharing a report, since they can include application data.
+
 ## Built-in `--cov-sysmon` coverage
+
+!!! note "Unreleased"
+    When pytest-cov is installed and would normally load, PyRN
+    [preserves its `no_cover` marker and fixture](changelog.md#unreleased).
+    Use `@pytest.mark.no_cover` or request the `no_cover` fixture to pause
+    measurement during the test call. Setup and teardown still count. Both forms
+    work with strict markers and warnings treated as errors. Explicitly disabling
+    the plugin with `-p no:cov` also disables this compatibility behavior.
 
 Passing `--cov-sysmon`, bare `--cov`, or any `--cov-*` flag enables CPython 3.12+ `COVERAGE_CORE=sysmon` coverage without `pytest-cov`:
 

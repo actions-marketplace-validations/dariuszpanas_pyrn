@@ -10597,6 +10597,9 @@ def _has_custom_runtest_hooks(
         for impl in get_hookimpls():
             if impl.plugin is worker_plugin:
                 continue
+            if hname == "pytest_runtest_call" and impl.plugin is worker_plugin.no_cover_plugin:
+                # _check_fast_path rejects both marked items and requests for no_cover.
+                continue
             if input_plugin is not None and hname == "pytest_pyfunc_call" and impl.plugin is input_plugin:
                 continue
             mod = getattr(impl.function, "__module__", "") or ""
@@ -10689,10 +10692,22 @@ def _assertion_compare_context(item: Any) -> Any:
             util._config = saved_config
 
 
+_RecordedWarning = namedtuple(
+    "_RecordedWarning", "when nodeid category message filename lineno"
+)
+_MAX_WARNING_GROUPS = 256
+
+
+def _warning_text(value: object, limit: int) -> str:
+    text = str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 class _WorkerPlugin:
     """Lightweight pytest plugin to track deselected items, collected modules, reports, and errors."""
 
     def __init__(self, root_str: str, root_lower: str, module_cls: type[Any]) -> None:
+        self.no_cover_plugin: Any = None
         self._root_str = root_str
         self._root_lower = root_lower
         self._module_cls = module_cls
@@ -10711,6 +10726,85 @@ class _WorkerPlugin:
         self._allowed_collect_files: set[str] | None = None
         self._allowed_collect_dirs: set[str] | None = None
         self._allowed_collect_subtrees: tuple[tuple[str, str], ...] = ()
+        # Historic config warnings can arrive before the first reset_unit().
+        # Keep them until the first unit completes, including a collection error.
+        self._pending_warnings: dict[_RecordedWarning, int] = {}
+        self._dropped_warnings = 0
+
+    def pytest_warning_recorded(self, warning_message: Any, when: str, nodeid: str) -> None:
+        """Observe warnings after pytest applied command, config and item filters."""
+        try:
+            filename = str(warning_message.filename)
+            if os.path.isabs(filename):
+                rel = _normalize_repo_rel(filename, self._root_str, self._root_lower)
+                filename = rel or filename.replace("\\", "/").split("/site-packages/")[-1]
+                if os.path.isabs(filename):
+                    filename = os.path.basename(filename)
+            record = _RecordedWarning(
+                when if when in ("config", "collect", "runtest") else "config",
+                _warning_text(nodeid or "", 1024),
+                _warning_text(warning_message.category.__name__, 128),
+                _warning_text(warning_message.message, 2048),
+                _warning_text(filename, 1024),
+                min(max(int(warning_message.lineno), 0), 2**31 - 1),
+            )
+            count = self._pending_warnings.get(record, 0)
+            if count or len(self._pending_warnings) < _MAX_WARNING_GROUPS:
+                self._pending_warnings[record] = count + 1
+                return
+        except BaseException as exc:
+            # A custom warning's presentation must not turn a pass into a failure.
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+        self._dropped_warnings += 1
+
+    def flush_warnings(self, chan: _JsonChannel, config: Any, *, session_end: bool = False) -> None:
+        if not self._pending_warnings and not self._dropped_warnings:
+            return
+        if config.pluginmanager.hasplugin("warnings"):
+            chan.send({
+                "event": "warnings",
+                "warnings": [
+                    dict(record._asdict(), count=count,
+                         when="sessionfinish" if session_end and record.when == "config" else record.when)
+                    for record, count in self._pending_warnings.items()
+                ],
+                "dropped": self._dropped_warnings,
+                "suppressed": bool(getattr(config.option, "disable_warnings", False)),
+            })
+        self._pending_warnings.clear()
+        self._dropped_warnings = 0
+
+    @contextlib.contextmanager
+    def startup_warnings(self, config: Any) -> Any:
+        """pytest applies filters but writes some startup warnings directly to stderr.
+
+        Observe those while the worker owns stderr. Leave filters, custom handlers
+        and nested recording contexts (including pytest.warns) in control.
+        """
+        import warnings
+
+        original = warnings.showwarning
+        if not config.pluginmanager.hasplugin("warnings") or original is not getattr(
+            warnings, "_showwarning_orig", original
+        ):
+            yield
+            return
+
+        def show(message: Any, category: Any, filename: str, lineno: int,
+                 file: Any = None, line: str | None = None) -> None:
+            if file is not None:
+                original(message, category, filename, lineno, file, line)
+                return
+            record = warnings.WarningMessage(message, category, filename, lineno, file, line)
+            self.pytest_warning_recorded(record, "config", "")
+
+        warnings.showwarning = show
+        try:
+            yield
+        finally:
+            if warnings.showwarning is show:
+                warnings.showwarning = original
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
@@ -11520,8 +11614,12 @@ def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[
 
         from _pytest import fixtures, python
         from _pytest.fixtures import FuncFixtureInfo, SubRequest, TopRequest
-        from _pytest.python import CallSpec2, DirectParamFixtureDef, Function
+        from _pytest.python import DirectParamFixtureDef, Function
         from _pytest.scope import Scope
+
+        # pytest 9.2 deprecated the CallSpec2 alias. Avoid triggering its
+        # module-level deprecation warning before project filters are installed.
+        call_spec_type = vars(python).get("CallSpec") or vars(python).get("CallSpec2")
 
         def stock(module: Any, name: str, source: str) -> Any:
             fn = vars(module)[name]
@@ -11553,7 +11651,7 @@ def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[
         return None
 
     def begin(item: Any) -> Any:
-        if type(item) is not Function or type(spec := attr(item, "callspec", None)) is not CallSpec2:
+        if type(item) is not Function or type(spec := attr(item, "callspec", None)) is not call_spec_type:
             return None
         info = attr(item, "_fixtureinfo")
         if type(info) is not FuncFixtureInfo:
@@ -12599,6 +12697,8 @@ def _check_fast_path(
     for marker in item.iter_markers():
         if marker.name != "parametrize":
             return False, []
+    if "no_cover" in getattr(item, "fixturenames", ()):
+        return False, []
 
     callspec = getattr(item, "callspec", None)
     param_names = set(callspec.params.keys()) if callspec is not None else set()
@@ -14320,6 +14420,7 @@ def _compute_sanitized_addopts_override(
     config_file: str | None,
     extra_pytest_args: list[str],
     seed_args: list[str],
+    configured_plugins: list[str],
 ) -> str | None:
     """Inspect active pytest config `addopts`; return sanitized `-o addopts=...` value ONLY if conflicts exist."""
     inifile, overrides = _extract_ini_overrides_and_inifile(config_file, extra_pytest_args)
@@ -14362,6 +14463,8 @@ def _compute_sanitized_addopts_override(
         return None
     if not tokens:
         return None
+    # Remember explicit plugin requests even when the worker strips them from addopts.
+    configured_plugins.extend(_extract_p_plugin_args(tokens))
     kept = _strip_conflicting_addopts(tokens)
     if kept == tokens:
         return None
@@ -14411,51 +14514,46 @@ def _extract_p_plugin_args(tokens: list[str] | tuple[str, ...]) -> list[str]:
     return out
 
 
-def _xdist_plugin_installed() -> bool:
-    """Return True when pytest-xdist's `xdist` plugin is discoverable without importing it."""
+def _pytest_plugin_installed(module: str, distribution: str, names: tuple[str, ...]) -> bool:
+    """Check for a pytest11 entry point without importing a suppressed plugin."""
     import importlib.metadata
     import importlib.util
 
     try:
-        spec = importlib.util.find_spec("xdist")
+        spec = importlib.util.find_spec(module)
     except (ImportError, ValueError, AttributeError):
         return False
     if spec is None:
         return False
     try:
-        dist = importlib.metadata.distribution("pytest-xdist")
+        dist = importlib.metadata.distribution(distribution)
     except importlib.metadata.PackageNotFoundError:
         try:
             return any(
-                ep.name == "xdist"
+                ep.name in names
                 for ep in importlib.metadata.entry_points(group="pytest11")
             )
         except Exception:
             return False
     except Exception:
         return False
-    return any(ep.group == "pytest11" and ep.name == "xdist" for ep in dist.entry_points)
+    return any(ep.group == "pytest11" and ep.name in names for ep in dist.entry_points)
 
 
-def _register_disabled_xdist_group_marker(
+def _restore_suppressed_markers(
     py_config: Any,
     extra_pytest_args: list[str],
     orig_env_addopts: str | None,
-) -> None:
-    """Preserve `xdist_group` marker registration when pyrn suppresses an installed `pytest-xdist`."""
+    configured_plugins: list[str],
+) -> bool:
+    """Restore markers of plugins PyRN suppressed. Return whether to provide no_cover."""
     pm = py_config.pluginmanager
-    if pm.hasplugin("xdist") or pm.hasplugin("xdist.plugin") or not pm.is_blocked("xdist"):
-        return
-
-    existing_markers = py_config.getini("markers") or ()
-    if any(
-        isinstance(line, str)
-        and line.split(":", 1)[0].split("(", 1)[0].strip() == "xdist_group"
-        for line in existing_markers
-    ):
-        return
-
-    user_plugin_args = _extract_p_plugin_args(extra_pytest_args)
+    existing_markers = {
+        line.split(":", 1)[0].split("(", 1)[0].strip()
+        for line in py_config.getini("markers") or ()
+        if isinstance(line, str)
+    }
+    user_plugin_args = configured_plugins + _extract_p_plugin_args(extra_pytest_args)
     ini_addopts = py_config.getini("addopts")
     if isinstance(ini_addopts, (list, tuple)):
         user_plugin_args.extend(_extract_p_plugin_args(ini_addopts))
@@ -14470,18 +14568,92 @@ def _register_disabled_xdist_group_marker(
         if part.strip()
     )
 
-    if any(arg in ("no:xdist", "no:xdist.plugin") for arg in user_plugin_args):
-        return
-
     autoload_disabled = bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")) or bool(
         getattr(py_config.option, "disable_plugin_autoload", False)
     )
-    explicit_xdist = any(arg in ("xdist", "xdist.plugin") for arg in user_plugin_args)
-    if autoload_disabled and not explicit_xdist:
-        return
 
-    if _xdist_plugin_installed():
+    def suppressed(name: str, *aliases: str) -> bool:
+        names = (name, *aliases)
+        return (
+            pm.is_blocked(name)
+            and not any(pm.hasplugin(n) or "no:" + n in user_plugin_args for n in names)
+            and (not autoload_disabled or any(n in user_plugin_args for n in names))
+        )
+
+    if (
+        "xdist_group" not in existing_markers
+        and suppressed("xdist", "xdist.plugin")
+        and _pytest_plugin_installed("xdist", "pytest-xdist", ("xdist",))
+    ):
         py_config.addinivalue_line("markers", _XDIST_GROUP_MARKER_LINE)
+    if not (
+        suppressed("cov", "pytest_cov", "pytest_cov.plugin")
+        and _pytest_plugin_installed("pytest_cov", "pytest-cov", ("pytest_cov", "cov"))
+    ):
+        return False
+    if "no_cover" not in existing_markers:
+        py_config.addinivalue_line("markers", "no_cover: disable coverage for this test.")
+    return True
+
+
+def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
+                            root_lower: str) -> list[str] | None:
+    """Report only already loaded conftests, without collecting or importing anything.
+
+    A fixture registered on another worker or later during collection is also
+    checked at setup. Unknown plugin and fixture managers do not opt in.
+    """
+    try:
+        pm = session.config.pluginmanager
+        for plugin in pm.get_plugins():
+            if id(plugin) in initial_plugins:
+                continue
+            if type(plugin) is ModuleType:
+                module = vars(plugin).get("__name__")
+            elif type(plugin) is type:
+                # pytest 8 registers its legacy tmpdir plugin as a class.
+                module = vars(plugin).get("__module__")
+            else:
+                module = type(plugin).__module__
+            if type(module) is not str or not module.startswith("_pytest."):
+                return None
+        manager = session._fixturemanager
+        if hasattr(manager, "_get_all_fixture_defs"):
+            definitions = manager._get_all_fixture_defs()
+        else:
+            definitions = (fd for entries in manager._arg2fixturedefs.values() for fd in entries)
+        if any(fixture.scope == "package" for fixture in definitions):
+            return None
+        # Recent pytest versions defer parsing a conftest until its directory
+        # is collected. Inspect only concrete marker objects. Never evaluate
+        # user descriptors or a scope callback a second time.
+        if getattr(manager, "_pending_conftests", None):
+            from _pytest.fixtures import FixtureFunctionDefinition
+
+            for holder in manager._pending_conftests.values():
+                if type(holder) is not ModuleType:
+                    return None
+                namespace = vars(holder)
+                if "__dir__" in namespace or "__getattr__" in namespace:
+                    return None
+                for value in namespace.values():
+                    if type(value) is FixtureFunctionDefinition:
+                        scope = value._fixture_function_marker.scope
+                        if type(scope) is not str or scope == "package":
+                            return None
+        paths = set()
+        for plugin in pm._conftest_plugins:
+            path = _normalize_repo_rel(vars(plugin).get("__file__"), root, root_lower)
+            if not path:
+                return None
+            paths.add(path)
+        result = sorted(paths)
+        # The handshake also has a bounded allowance for absent boot assets.
+        if len(json.dumps(result, ensure_ascii=True)) <= 8192:
+            return result
+    except Exception:
+        pass
+    return None
 
 
 def main() -> int:
@@ -14701,9 +14873,25 @@ def main() -> int:
     early_boot_requires_restart = early_assets is not None and early_assets.merge_into(tracer)
 
     class _FixtureTracePlugin:
+        check_package_scope: frozenset[str] | None = None
+
         @pytest.hookimpl(hookwrapper=True)
         def pytest_fixture_setup(self, fixturedef: Any, request: Any) -> Any:
-            del request
+            # Parametrization can promote a function fixture to package scope.
+            # Outside a package pytest falls back to Session ownership.
+            if (
+                self.check_package_scope is not None
+                and request.scope == "package"
+                and isinstance(request.node, pytest.Package)
+                and _normalize_repo_rel(
+                    request.node.path, root_str, root_lower, allow_root=True
+                ) not in self.check_package_scope
+            ):
+                pytest.fail(
+                    f"Unexpected package fixture {fixturedef.argname!r} for {request.node.nodeid!r}. "
+                    "Discovery scheduled independent units. Stopping before duplicate setup.",
+                    pytrace=False,
+                )
             active_tr = _ACTIVE_TRACER
             token = (
                 active_tr.begin_fixture_setup(fixturedef) if active_tr is not None else None
@@ -14715,6 +14903,28 @@ def main() -> int:
                     active_tr.end_fixture_setup(fixturedef, token)
 
     fixture_trace_plugin = _FixtureTracePlugin()
+
+    class _NoCoverHook:
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_call(self, item: Any) -> Any:
+            # Pytest-cov leaves fixture setup and teardown covered. The daemon can
+            # change controllers between units, so consult the current one here.
+            if not cov_running or not (
+                item.get_closest_marker("no_cover") or "no_cover" in getattr(item, "fixturenames", ())
+            ):
+                yield
+                return
+            cov_ctrl.stop()
+            try:
+                yield
+            finally:
+                cov_ctrl.start()
+
+    class _NoCoverPlugin(_NoCoverHook):
+        @pytest.fixture
+        def no_cover(self) -> None:
+            """Request the same call-phase exclusion as pytest.mark.no_cover."""
+
     input_plugin = _item_input_plugin(pytest, tracer, _get_trusted_dirs()[0]) if check_items else None
 
     pytest_args: list[str] = [
@@ -14747,11 +14957,12 @@ def main() -> int:
         if extra_seed not in seed_args and Path(extra_seed).exists():
             seed_args.append(extra_seed)
 
+    configured_plugins: list[str] = []
     if "sanitized_addopts" in cfg:
         sanitized_addopts: str | None = cfg.get("sanitized_addopts")
     else:
         sanitized_addopts = _compute_sanitized_addopts_override(
-            project_root, config_file, extra_pytest_args, seed_args
+            project_root, config_file, extra_pytest_args, seed_args, configured_plugins
         )
     if sanitized_addopts is not None:
         pytest_args.extend(["-o", f"addopts={sanitized_addopts}"])
@@ -14793,13 +15004,33 @@ def main() -> int:
             boot_plugins: list[Any] = [worker_plugin, fixture_trace_plugin]
             if input_plugin is not None:
                 boot_plugins.append(input_plugin)
-            py_config = _prepareconfig(pytest_args, plugins=boot_plugins)
-            _register_disabled_xdist_group_marker(
-                py_config, extra_pytest_args, orig_env_addopts
-            )
-            py_config._do_configure()
-            session = Session.from_config(py_config)
-            py_config.hook.pytest_sessionstart(session=session)
+            try:
+                py_config = _prepareconfig(pytest_args, plugins=boot_plugins)
+            except Exception as exc:
+                # Pytest can wrap an import-time warning in PluginImportFailure.
+                # Keep the cause visible even in a bounded worker stderr tail.
+                if isinstance(exc.__cause__, Warning):
+                    cause = exc.__cause__
+                    raise RuntimeError(f"{type(cause).__name__}: {cause}") from exc
+                raise
+            if _restore_suppressed_markers(
+                py_config, extra_pytest_args, orig_env_addopts, configured_plugins
+            ):
+                worker_plugin.no_cover_plugin = _NoCoverPlugin()
+            elif any(
+                getattr(py_config.pluginmanager.getplugin(name), "__name__", None) == "pytest_cov.plugin"
+                for name in ("pytest_cov", "pytest_cov.plugin", "cov")
+            ):
+                # An explicit pytest-cov plugin provides the fixture and marker,
+                # but only PyRN controls the worker's coverage.py instance.
+                worker_plugin.no_cover_plugin = _NoCoverHook()
+            if worker_plugin.no_cover_plugin is not None:
+                py_config.pluginmanager.register(worker_plugin.no_cover_plugin, "pyrn-no-cover")
+            initial_plugins = {id(plugin) for plugin in py_config.pluginmanager.get_plugins()}
+            with worker_plugin.startup_warnings(py_config):
+                py_config._do_configure()
+                session = Session.from_config(py_config)
+                py_config.hook.pytest_sessionstart(session=session)
             for seed_path in seed_args:
                 if Path(seed_path).exists():
                     with contextlib.suppress(Exception):
@@ -14999,6 +15230,7 @@ def main() -> int:
     chan = _JsonChannel(host, port)
     hello: dict[str, Any] = {
         "event": "hello",
+        "independent_conftests": _independent_conftests(session, initial_plugins, root_str, root_lower),
         "auth_token": auth_token,
         "worker_id": worker_id,
         "pid": os.getpid(),
@@ -15016,6 +15248,10 @@ def main() -> int:
         if len(json.dumps(absent_assets, separators=(",", ":"), ensure_ascii=True)) <= 48 * 1024:
             hello["boot_absent_assets"] = absent_assets
     chan.send(hello)
+
+    def send_completion(payload: dict[str, Any]) -> None:
+        worker_plugin.flush_warnings(chan, py_config)
+        chan.send(payload)
 
     exit_code = 0
     recycle_reason: str | None = None
@@ -15090,6 +15326,10 @@ def main() -> int:
                 continue
 
             worker_received_unit = True
+            allowed_roots = msg.get("check_package_scope")
+            fixture_trace_plugin.check_package_scope = (
+                frozenset(allowed_roots) if allowed_roots is not None else None
+            )
             unit_id: str = msg["unit_id"]
             paths: list[str] = msg["paths"]
             markers: str | None = msg.get("markers")
@@ -15149,7 +15389,7 @@ def main() -> int:
                         "collect_ms": 0.0,
                     }
                 )
-                chan.send(
+                send_completion(
                     {
                         "event": "unit_done",
                         "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
@@ -15232,7 +15472,7 @@ def main() -> int:
                         cov_ctrl = None
                         cov_data_file = None
                         cov_running = False
-                        chan.send(
+                        send_completion(
                             {
                                 "event": "worker_error",
                                 "message": f"coverage initialization failed: {type(exc).__name__}: {exc}",
@@ -15257,7 +15497,7 @@ def main() -> int:
                     cov_running = True
                 except Exception as exc:
                     cov_running = False
-                    chan.send(
+                    send_completion(
                         {
                             "event": "worker_error",
                             "message": f"coverage start failed: {type(exc).__name__}: {exc}",
@@ -15444,7 +15684,7 @@ def main() -> int:
                 }
                 if _has_dynamic_plugin_registered():
                     err_payload["dynamic_plugin_registered"] = True
-                chan.send(err_payload)
+                send_completion(err_payload)
                 continue
 
             # Evaluate empty-collection eligibility on raw `collected` BEFORE exclude/explicit/shard filtering.
@@ -15687,7 +15927,7 @@ def main() -> int:
                 }
                 if _has_dynamic_plugin_registered():
                     done_co_payload["dynamic_plugin_registered"] = True
-                chan.send(done_co_payload)
+                send_completion(done_co_payload)
                 continue
 
             total_items = len(items)
@@ -15918,7 +16158,7 @@ def main() -> int:
                         done_payload["collection_reflection_paths"] = owners
             if dynamic_before_completion or _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
-            chan.send(done_payload)
+            send_completion(done_payload)
     finally:
         tracer.uninstall()
         teardown_errors: list[str] = []
@@ -15933,7 +16173,9 @@ def main() -> int:
                 cov_running = True
         try:
             try:
-                session._setupstate.teardown_exact(None)
+                # This teardown normally runs inside pytest's sessionfinish wrapper.
+                with _catch_warnings_context(py_config, py_config.hook, "config"):
+                    session._setupstate.teardown_exact(None)
             except BaseException as exc:
                 if isinstance(exc, KeyboardInterrupt):
                     raise
@@ -15996,6 +16238,9 @@ def main() -> int:
                     cov_ctrl.stop()
                     cov_ctrl.save()
                 cov_running = False
+        if worker_received_unit:
+            with contextlib.suppress(OSError):
+                worker_plugin.flush_warnings(chan, py_config, session_end=True)
         if teardown_errors:
             exit_code = 1
             for err_msg in teardown_errors:

@@ -5983,6 +5983,94 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
     }
 }
 
+#[tokio::test]
+async fn startup_uses_registered_scope_instead_of_guessing_the_type_of_a_binding() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(root, ".pyrn.toml", "[runner]\nxdist_worker_id=true\n");
+    write_repo_file(
+        root,
+        "local_models.py",
+        "from collections import UserDict\nclass Base(UserDict): pass\n",
+    );
+    for name in ["a", "b"] {
+        write_repo_file(
+            root,
+            &format!("tests/test_{name}.py"),
+            "def test_ok(): pass\n",
+        );
+    }
+    let startup = r#"import os, re
+from pathlib import Path
+from local_models import Base
+
+class Record(Base):
+    value: int | None = None
+
+def slot(worker: str | None) -> int | None:
+    if worker is None:
+        return None
+    match = re.fullmatch(r"gw([0-9]+)", worker)
+    if match is None:
+        raise ValueError(worker)
+    return int(match.group(1))
+
+INDEX = slot(os.getenv("PYTEST_XDIST_WORKER"))
+with Path(__file__).with_name("started").open("a") as log:
+    print(INDEX, file=log)
+"#;
+    let mut config = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: python,
+        workers: Some(2),
+        cache_dir: Some(cache.path().to_owned()),
+        ..RunConfig::default()
+    };
+    let started = root.join("tests/started");
+    for (extra, workers) in [
+        ("", 2),
+        (
+            "class Plugin: pass\ndef pytest_configure(config): config.pluginmanager.register(Plugin())\n",
+            1,
+        ),
+        (
+            "import pytest\ndef make():\n    return pytest.fixture(scope='package', autouse=True)(lambda: 1)\nshared = make()\n",
+            1,
+        ),
+    ] {
+        write_repo_file(root, "tests/conftest.py", &format!("{startup}{extra}"));
+        for collect_only in [false, true] {
+            config.collect_only = collect_only;
+            fs::write(&started, "").unwrap();
+            let report = execute_cold_run(&config).await.unwrap();
+            assert_eq!(report.exit_code, 0, "{report:?}");
+            assert_eq!(report.workers_requested, workers, "{report:?}");
+            let mut slots = read_events(&started);
+            slots.sort();
+            assert_eq!(
+                slots,
+                (0..workers).map(|x| x.to_string()).collect::<Vec<_>>()
+            );
+            if !collect_only {
+                assert_eq!(report.passed, 2);
+                assert_eq!(
+                    report
+                        .worker_stats
+                        .iter()
+                        .filter(|w| w.tests_run > 0)
+                        .count(),
+                    workers
+                );
+            }
+        }
+    }
+}
+
 const ORDINARY_MODEL: &str = "from parent import Base\nclass Item(Base): pass\n";
 const DECLARATIVE_MODELS: &str = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 class Base(DeclarativeBase): pass

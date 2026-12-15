@@ -25,7 +25,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 use walkdir::WalkDir;
 
 mod class_startup;
+mod grouping;
 mod scalar_bindings;
+
+pub(crate) use grouping::PackageGrouping;
 
 /// Discovered Python test file with static affinity and weight heuristics.
 #[derive(Clone, Debug)]
@@ -4285,6 +4288,13 @@ fn utf8_step(s: &str, i: usize) -> usize {
 }
 
 fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
+    split_python_logical_lines_numbered(content, |_| {})
+}
+
+fn split_python_logical_lines_numbered(
+    content: &str,
+    mut on_statement: impl FnMut(usize),
+) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut cur_indent: Option<usize> = None;
@@ -4293,7 +4303,11 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
     let mut escape = false;
     let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
 
-    for raw_line in content.lines() {
+    let mut start_line = 0;
+    for (index, raw_line) in content.lines().enumerate() {
+        if cur_indent.is_none() {
+            start_line = index + 1;
+        }
         let in_open_interp = !interp_stack.is_empty();
         let (scan_str, indent) = if let Some((q, true)) = plain_quote
             && !in_open_interp
@@ -4559,6 +4573,7 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
         if !in_string_or_interp && bracket_depth == 0 && !line_cont {
             let final_stmt = cur.trim();
             if !final_stmt.is_empty() {
+                on_statement(start_line);
                 out.push((cur_indent.unwrap_or(0), final_stmt.to_owned()));
             }
             cur.clear();
@@ -4567,6 +4582,7 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
     }
 
     if !cur.trim().is_empty() {
+        on_statement(start_line);
         out.push((cur_indent.unwrap_or(0), cur.trim().to_owned()));
     }
     out
@@ -5859,6 +5875,11 @@ pub(crate) struct ConftestFixtureDef {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConftestFixtureSummary {
+    #[serde(skip)]
+    grouping: grouping::Evidence,
+    /// Only a successful source scan can rule out an xdist worker ID reference.
+    #[serde(skip)]
+    xdist_worker_unreferenced: bool,
     defs: Vec<ConftestFixtureDef>,
     dynamic_module_scope: bool,
     dynamic_package_scope: bool,
@@ -6763,12 +6784,13 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         return ConftestFixtureSummary::default();
     }
     let logical_lines = split_python_logical_lines(content);
-    parse_conftest_module_fixtures_from_lines(content, &logical_lines)
+    parse_conftest_module_fixtures_from_lines(content, &logical_lines, &[])
 }
 
 fn parse_conftest_module_fixtures_from_lines(
     content: &str,
     logical_lines: &[(usize, String)],
+    line_numbers: &[usize],
 ) -> ConftestFixtureSummary {
     if !content.contains("fixture")
         && !content.contains("scope")
@@ -6778,6 +6800,8 @@ fn parse_conftest_module_fixtures_from_lines(
         return ConftestFixtureSummary::default();
     }
 
+    let mut grouping = grouping::Evidence::default();
+    let mut decorator_line = None;
     let mut defs = Vec::new();
     let mut pending_fixture: Option<ParsedFixtureDecoratorArgs> = None;
     let mut active_fixture_def: Option<(usize, usize)> = None;
@@ -6786,7 +6810,7 @@ fn parse_conftest_module_fixtures_from_lines(
     let mut bindings = fixture_scope_bindings(content, logical_lines);
     let mut tc_tracker = TypeCheckingTracker::default();
 
-    for &(indent, ref stmt) in logical_lines {
+    for (line_idx, &(indent, ref stmt)) in logical_lines.iter().enumerate() {
         let code = stmt.trim();
         if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
@@ -6800,6 +6824,7 @@ fn parse_conftest_module_fixtures_from_lines(
                 if let Some(prev) = pending_fixture.take() {
                     record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
                 }
+                decorator_line = line_numbers.get(line_idx).copied();
                 pending_fixture = Some(meta);
             }
             continue;
@@ -6827,6 +6852,11 @@ fn parse_conftest_module_fixtures_from_lines(
                     }
                     let has_explicit_name = meta.name_override.is_some();
                     let exposed_name = meta.name_override.unwrap_or_else(|| fn_name.clone());
+                    if (is_package_scope || is_dynamic_scope)
+                        && let Some(line) = decorator_line
+                    {
+                        grouping.fixture(line, is_dynamic_scope, meta.autouse);
+                    }
                     let idx = defs.len();
                     defs.push(ConftestFixtureDef {
                         name: exposed_name,
@@ -6933,6 +6963,8 @@ fn parse_conftest_module_fixtures_from_lines(
         || (contains_class_fixture(content) && !has_parsed_cls);
 
     ConftestFixtureSummary {
+        grouping,
+        xdist_worker_unreferenced: false,
         defs,
         dynamic_module_scope,
         dynamic_package_scope,
@@ -7308,6 +7340,7 @@ type LocalFixtureMemo =
 struct CachedParsedModule {
     content: String,
     logical_lines: Vec<(usize, String)>,
+    line_numbers: Vec<usize>,
     base_fixtures: ConftestFixtureSummary,
 }
 
@@ -7491,11 +7524,13 @@ impl SharedDiscoveryCache {
             return Some(Arc::clone(hit));
         }
         let content = read_text_lossy(target_file)?;
-        let logical_lines = split_python_logical_lines(&content);
-        let base_fixtures = parse_conftest_module_fixtures_from_lines(&content, &logical_lines);
+        let (logical_lines, line_numbers) = grouping::module_lines(target_file, &content);
+        let base_fixtures =
+            parse_conftest_module_fixtures_from_lines(&content, &logical_lines, &line_numbers);
         let parsed = Arc::new(CachedParsedModule {
             content,
             logical_lines,
+            line_numbers,
             base_fixtures,
         });
         if let Ok(mut guard) = self.parsed_module_cache.write() {
@@ -7530,6 +7565,8 @@ struct FixtureScanCtx<'a> {
     shared: Option<&'a SharedDiscoveryCache>,
     /// Supplied only for direct package conftest scans. Never applies to recursive imports.
     package_config: Option<&'a PyrnConfig>,
+    /// Interpreter paths for literal plugin declarations, separate from project imports.
+    plugin_pythonpath: Option<&'a [String]>,
     recorder: Option<&'a mut PluginProbeRecorder>,
     now_ns: i128,
     /// `true` when scanning `conftest.py` files or active plugins where cross-module
@@ -15965,6 +16002,7 @@ fn scan_module_level_fixture_bindings(
     file_path: &Path,
     content: &str,
     logical_lines: &[(usize, String)],
+    line_numbers: &[usize],
     pythonpath: &[String],
     active_stack: &mut HashSet<PathBuf>,
     memo: &mut LocalFixtureMemo,
@@ -15976,6 +16014,11 @@ fn scan_module_level_fixture_bindings(
     track_helpers_requested: bool,
     summary: &mut ConftestFixtureSummary,
 ) {
+    if depth == 0 && ctx.track_conftest_registration && !site_plugin_mode {
+        // Source is decoded lossily. Keep uninspectable conftests conservative.
+        summary.xdist_worker_unreferenced = !content.contains("PYTEST_XDIST_WORKER")
+            && !content.contains(char::REPLACEMENT_CHARACTER);
+    }
     let (site_module_bound_names, site_module_binding_counts) = if site_plugin_mode {
         let Some(pair) = collect_site_plugin_module_bindings(content) else {
             summary.dynamic_module_scope = true;
@@ -16026,8 +16069,8 @@ fn scan_module_level_fixture_bindings(
     let mut active_local_symbol: Option<(usize, String)> = None;
     let mut active_local_nested_def_indent: Option<usize> = None;
     let mut local_symbols: HashMap<String, LocalSymbolBodyFacts> = HashMap::new();
-    let mut startup_hook_seeds: Vec<(String, bool)> = Vec::new();
-    let mut module_exec_exprs: Vec<String> = Vec::new();
+    let mut startup_hook_seeds: Vec<(String, bool, usize)> = Vec::new();
+    let mut module_exec_exprs: Vec<(usize, String)> = Vec::new();
     let mut module_exec_base_symbols: Vec<String> = Vec::new();
     let mut fixture_decorator_param_exprs: Vec<String> = Vec::new();
     let mut rebound_local_symbols: HashSet<String> = HashSet::new();
@@ -16094,7 +16137,9 @@ fn scan_module_level_fixture_bindings(
         && (content.contains("get_plugin") || content.contains("getplugin"))
         && content_potentially_shadows_bool(logical_lines));
 
-    for &(indent, ref stmt) in logical_lines {
+    let mut evidence = grouping::Observer::new(summary, logical_lines, line_numbers);
+    for (line_idx, &(indent, ref stmt)) in logical_lines.iter().enumerate() {
+        evidence.observe_completed(summary, line_idx, module_exec_base_symbols.len());
         let code = stmt.trim();
         if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
@@ -16137,6 +16182,11 @@ fn scan_module_level_fixture_bindings(
         {
             summary.has_unresolved_package_fixture = true;
             summary.has_conftest_plugin_registration = true;
+            evidence.registration(
+                &mut summary.grouping,
+                line_idx,
+                "plugin manager may register fixtures",
+            );
         }
 
         if let Some((cfg_indent, ref cfg_param)) = in_pytest_configure {
@@ -16653,13 +16703,13 @@ fn scan_module_level_fixture_bindings(
                         summary.has_unresolved_wildcard_or_plugin = true;
                         summary.has_dynamic_startup_hook = true;
                     }
-                    startup_hook_seeds.push((fn_name.to_owned(), false));
+                    startup_hook_seeds.push((fn_name.to_owned(), false, line_idx));
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode
                     && !site_plugin_mode
                     && is_conftest_pre_collection_hook_name(fn_name)
                 {
-                    startup_hook_seeds.push((fn_name.to_owned(), true));
+                    startup_hook_seeds.push((fn_name.to_owned(), true, line_idx));
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode && is_dynamic_fixture_activation_hook_name(fn_name) {
                     summary.has_dynamic_startup_hook = true;
@@ -17950,7 +18000,7 @@ fn scan_module_level_fixture_bindings(
                         if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
                             continue;
                         }
-                        if let Some(target) = resolve_module_file_with_cache(
+                        let sub = if let Some(target) = resolve_module_file_with_cache(
                             root_canon,
                             file_path,
                             0,
@@ -17971,6 +18021,18 @@ fn scan_module_level_fixture_bindings(
                                 track_local_helpers,
                             );
                             outcome.merge_child(child_out);
+                            Some(sub)
+                        } else if depth == 0 && plug == "pytest_django.plugin" {
+                            installed_django_conftest_plugin(
+                                root_canon,
+                                file_path,
+                                pythonpath,
+                                ctx.plugin_pythonpath,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(sub) = sub {
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
                             summary.dynamic_package_scope |= sub.dynamic_package_scope;
                             summary.has_dynamic_scope |= sub.has_dynamic_scope;
@@ -18278,7 +18340,7 @@ fn scan_module_level_fixture_bindings(
                             summary.has_unresolved_package_fixture = true;
                             if rhs_has_exec {
                                 if track_local_helpers {
-                                    module_exec_exprs.push(rhs_clean.to_owned());
+                                    module_exec_exprs.push((line_idx, rhs_clean.to_owned()));
                                 } else {
                                     summary.has_conftest_plugin_registration = true;
                                 }
@@ -18395,7 +18457,7 @@ fn scan_module_level_fixture_bindings(
                                 &pytest_modules,
                             )
                         {
-                            module_exec_exprs.push(part.to_owned());
+                            module_exec_exprs.push((line_idx, part.to_owned()));
                         } else {
                             summary.has_conftest_plugin_registration = true;
                         }
@@ -18405,6 +18467,7 @@ fn scan_module_level_fixture_bindings(
         }
     }
 
+    evidence.observe_completed(summary, logical_lines.len(), module_exec_base_symbols.len());
     if track_local_helpers {
         let mut probe_cache: HashMap<(usize, String), Option<PathBuf>> = HashMap::new();
         let mut direct_mutators: HashSet<String> = imported_mutating_helpers;
@@ -18548,7 +18611,7 @@ fn scan_module_level_fixture_bindings(
         //    (`pytest_configure`, `pytest_addoption`, `pytest_cmdline_main`, `pytest_itemcollected`)
         //    only permit allowlisted config/marker/option/django/stdlib calls, verified pure
         //    same-file helpers, and resolved clean in-repo imports; anything else fails closed.
-        for (seed_name, is_extra_pre_collection) in &startup_hook_seeds {
+        for (seed_name, is_extra_pre_collection, line_idx) in &startup_hook_seeds {
             let mut hook_fail_closed = has_cyclic_wildcard_import;
             let structured_hook = is_allowlisted_structured_hook_name(seed_name);
             let mut visited: HashSet<String> = HashSet::new();
@@ -18679,6 +18742,11 @@ fn scan_module_level_fixture_bindings(
             if hook_fail_closed || (reachable_mod_flags & reachable_attr_flags) != 0 {
                 summary.has_unresolved_package_fixture = true;
                 summary.has_conftest_plugin_registration = true;
+                evidence.registration(
+                    &mut summary.grouping,
+                    *line_idx,
+                    "startup hook may register fixtures",
+                );
                 if *is_extra_pre_collection {
                     summary.dynamic_module_scope = true;
                     summary.has_unresolved_wildcard_or_plugin = true;
@@ -18700,7 +18768,7 @@ fn scan_module_level_fixture_bindings(
             let mut reachable_mod_flags = 0u8;
             let mut reachable_attr_flags = 0u8;
             let mut fail_closed = has_cyclic_wildcard_import;
-            for base in &module_exec_base_symbols {
+            for (index, base) in module_exec_base_symbols.iter().enumerate() {
                 if fail_closed {
                     break;
                 }
@@ -18708,6 +18776,7 @@ fn scan_module_level_fixture_bindings(
                     || direct_mutators.contains(base)
                     || !local_symbols.contains_key(base)
                 {
+                    evidence.unverified_base(&mut summary.grouping, index);
                     fail_closed = true;
                     break;
                 }
@@ -18715,7 +18784,7 @@ fn scan_module_level_fixture_bindings(
                     stack.push(base.clone());
                 }
             }
-            for expr in &module_exec_exprs {
+            for (line_idx, expr) in &module_exec_exprs {
                 if fail_closed {
                     break;
                 }
@@ -18728,6 +18797,11 @@ fn scan_module_level_fixture_bindings(
                     &summary.known_non_fixture_values,
                     &fixture_bindings,
                 ) else {
+                    evidence.registration(
+                        &mut summary.grouping,
+                        *line_idx,
+                        "startup call may register fixtures",
+                    );
                     fail_closed = true;
                     break;
                 };
@@ -18736,6 +18810,11 @@ fn scan_module_level_fixture_bindings(
                         || direct_mutators.contains(&c)
                         || !local_symbols.contains_key(&c)
                     {
+                        evidence.registration(
+                            &mut summary.grouping,
+                            *line_idx,
+                            "startup call may register fixtures",
+                        );
                         fail_closed = true;
                         break;
                     }
@@ -18914,6 +18993,16 @@ fn scan_module_level_fixture_bindings(
             }
             if fail_closed || (reachable_mod_flags & reachable_attr_flags) != 0 {
                 summary.has_conftest_plugin_registration = true;
+                if !has_cyclic_wildcard_import
+                    && module_exec_base_symbols.is_empty()
+                    && let [(line_idx, _)] = module_exec_exprs.as_slice()
+                {
+                    evidence.registration(
+                        &mut summary.grouping,
+                        *line_idx,
+                        "startup call may register fixtures",
+                    );
+                }
             }
         }
 
@@ -19509,6 +19598,7 @@ fn parse_module_fixtures_recursive_inner(
             file_path,
             &cached_mod.content,
             &cached_mod.logical_lines,
+            &cached_mod.line_numbers,
             pythonpath,
             active_stack,
             memo,
@@ -19529,13 +19619,15 @@ fn parse_module_fixtures_recursive_inner(
                 FixtureScanOutcome::default(),
             );
         };
-        let logical_lines = split_python_logical_lines(&content);
-        let mut s = parse_conftest_module_fixtures_from_lines(&content, &logical_lines);
+        let (logical_lines, line_numbers) = grouping::module_lines(file_path, &content);
+        let mut s =
+            parse_conftest_module_fixtures_from_lines(&content, &logical_lines, &line_numbers);
         scan_module_level_fixture_bindings(
             root_canon,
             file_path,
             &content,
             &logical_lines,
+            &line_numbers,
             pythonpath,
             active_stack,
             memo,
@@ -20083,12 +20175,13 @@ fn resolve_test_file_direct_fixture_imports(
     }
 
     let logical_lines = split_python_logical_lines(content);
-    let mut summary = parse_conftest_module_fixtures_from_lines(content, &logical_lines);
+    let mut summary = parse_conftest_module_fixtures_from_lines(content, &logical_lines, &[]);
     let mut active_stack = HashSet::new();
     let mut memo = LocalFixtureMemo::new();
     let mut ctx = FixtureScanCtx {
         shared: shared_cache,
         package_config: None,
+        plugin_pythonpath: None,
         recorder: None,
         now_ns: 0,
         track_conftest_registration: false,
@@ -20099,6 +20192,7 @@ fn resolve_test_file_direct_fixture_imports(
         abs_path,
         content,
         &logical_lines,
+        &[],
         pythonpath,
         &mut active_stack,
         &mut memo,
@@ -21277,6 +21371,27 @@ fn verified_devtools_pytest11_summary(
     Some(summary)
 }
 
+/// A literal `pytest_plugins` declaration may repeat an installed plugin already loaded
+/// by `-p`. Use the same fixture dependencies in both cases. Never look through a local
+/// package initializer to a same-named submodule in site-packages.
+fn installed_django_conftest_plugin(
+    root: &Path,
+    conftest: &Path,
+    pythonpath: &[String],
+    plugin_pythonpath: Option<&[String]>,
+) -> Option<ConftestFixtureSummary> {
+    let paths = plugin_pythonpath?;
+    if resolve_module_file_in_repo(root, conftest, 0, "pytest_django", pythonpath).is_some() {
+        return None;
+    }
+    let package = resolve_module_file_in_repo(root, conftest, 0, "pytest_django", paths)?;
+    let target = resolve_module_file_in_repo(root, conftest, 0, "pytest_django.plugin", paths)?;
+    if !package.ends_with("__init__.py") || target.parent() != package.parent() {
+        return None;
+    }
+    known_installed_pytest11_summary(root, "pytest_django.plugin", &target, paths)
+}
+
 fn known_installed_pytest11_summary(
     root_canon: &Path,
     plug: &str,
@@ -21878,6 +21993,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     let mut ctx = FixtureScanCtx {
                         shared: None,
                         package_config: None,
+                        plugin_pythonpath: None,
                         recorder: Some(&mut rec),
                         now_ns,
                         track_conftest_registration: true,
@@ -21924,6 +22040,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                 let mut ctx = FixtureScanCtx {
                     shared: shared_plugin_cache.as_ref(),
                     package_config: None,
+                    plugin_pythonpath: None,
                     recorder: None,
                     now_ns: 0,
                     track_conftest_registration: true,
@@ -24562,12 +24679,14 @@ fn resolve_effective_conftest_module_scope<'a>(
     root_canon: &Path,
     file_dir: &Path,
     pythonpath: &[String],
+    plugin_pythonpath: &[String],
     cfg: &PyrnConfig,
     root_plugin_summary: &ConftestFixtureSummary,
     asyncio_stateful_loop_scope: bool,
     shared_cache: Option<&SharedDiscoveryCache>,
     file_summary_cache: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     dir_effective_cache: &'a mut HashMap<PathBuf, EffectiveConftestModuleScope>,
+    grouping: &mut PackageGrouping,
 ) -> &'a EffectiveConftestModuleScope {
     if !dir_effective_cache.contains_key(file_dir) {
         let mut chain_dirs = Vec::new();
@@ -24614,11 +24733,12 @@ fn resolve_effective_conftest_module_scope<'a>(
                     let mut ctx = FixtureScanCtx {
                         shared: shared_cache,
                         package_config: pkg_dir_rel.as_ref().map(|_| cfg),
+                        plugin_pythonpath: Some(plugin_pythonpath),
                         recorder: None,
                         now_ns: 0,
                         track_conftest_registration: true,
                     };
-                    parse_module_fixtures_recursive_inner(
+                    let (summary, _) = parse_module_fixtures_recursive_inner(
                         root_canon,
                         &conftest,
                         pythonpath,
@@ -24628,8 +24748,9 @@ fn resolve_effective_conftest_module_scope<'a>(
                         0,
                         false,
                         true,
-                    )
-                    .0
+                    );
+                    grouping.record(root_canon, &dir, &summary);
+                    summary
                 } else {
                     ConftestFixtureSummary::default()
                 }
@@ -25417,7 +25538,7 @@ pub fn discover_test_files_with_cache_report(
         disable_plugin_cache: explicit.disable_plugin_cache,
         disable_shared_discovery_cache: explicit.disable_shared_discovery_cache,
     };
-    let (files, resolved, cache_counters) = discover_test_files_inner(
+    let (files, resolved, cache_counters, _) = discover_test_files_inner(
         project_root,
         None,
         targets,
@@ -25461,7 +25582,7 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
     options: &DiscoveryOptions<'_>,
     env: &DiscoveryEnv<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
-    discover_test_files_with_config_root_and_cache(
+    let (files, targets, _) = discover_test_files_with_config_root_and_cache(
         project_root,
         config_root_override,
         targets,
@@ -25474,7 +25595,8 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
             disable_plugin_cache: false,
             disable_shared_discovery_cache: false,
         },
-    )
+    )?;
+    Ok((files, targets))
 }
 
 pub(crate) fn discover_test_files_with_config_root_and_cache(
@@ -25485,8 +25607,8 @@ pub(crate) fn discover_test_files_with_config_root_and_cache(
     config: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
     env_with_cache: &DiscoveryEnvWithCache<'_>,
-) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
-    let (files, resolved, _) = discover_test_files_inner(
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets, PackageGrouping)> {
+    let (files, resolved, _, grouping) = discover_test_files_inner(
         project_root,
         config_root_override,
         targets,
@@ -25495,7 +25617,7 @@ pub(crate) fn discover_test_files_with_config_root_and_cache(
         options,
         env_with_cache,
     )?;
-    Ok((files, resolved))
+    Ok((files, resolved, grouping))
 }
 
 fn discover_test_files_inner(
@@ -25506,7 +25628,12 @@ fn discover_test_files_inner(
     config: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
     env_with_cache: &DiscoveryEnvWithCache<'_>,
-) -> Result<(Vec<DiscoveredFile>, ResolvedTargets, PluginCacheCounters)> {
+) -> Result<(
+    Vec<DiscoveredFile>,
+    ResolvedTargets,
+    PluginCacheCounters,
+    PackageGrouping,
+)> {
     let env = env_with_cache.env;
     let mut cache_counters = PluginCacheCounters::default();
     let plugin_cache_dir = resolve_plugin_cache_dir(
@@ -25653,19 +25780,33 @@ fn discover_test_files_inner(
         );
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
     let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
+    let mut grouping = PackageGrouping::default();
     for (_, abs_path) in &seen_entries {
         let parent_dir = abs_path.parent().unwrap_or(&root_canon);
         let _ = resolve_effective_conftest_module_scope(
             &root_canon,
             parent_dir,
             &search_pythonpath,
+            &plugin_pythonpath,
             cfg,
             &cli_plugin_summary,
             effective.asyncio_stateful_loop_scope,
             shared_discovery_cache.as_ref(),
             &mut conftest_summary_cache,
             &mut conftest_effective_cache,
+            &mut grouping,
         );
+    }
+    // Static planning stays conservative. At execution, a worker can disprove
+    // uncertain conftest imports, but never a lifetime established by test
+    // code, a package initializer, a scope override or a real fixture.
+    let confirmed = std::sync::Mutex::new(BTreeSet::new());
+    let keep_static = cli_plugin_summary.has_conftest_plugin_registration
+        || (!cfg.xdist_worker_id && grouping.may_read_xdist_worker);
+    for scope in conftest_effective_cache.values() {
+        grouping
+            .confirmed_roots
+            .extend(scope.package_fixture_owners.values().flatten().cloned());
     }
 
     let classify_one = |(rel_path, abs_path): &(String, PathBuf)| -> Result<(DiscoveredFile, FileHints, bool, f64)> {
@@ -25745,6 +25886,9 @@ fn discover_test_files_inner(
         let mut package_fixture_roots_set: BTreeSet<String> = local_pkg_roots;
         if let Some(root) = initializer_lifecycles.root(rel_path) {
             package_fixture_roots_set.insert(root.to_owned());
+        }
+        if !package_fixture_roots_set.is_empty() {
+            confirmed.lock().unwrap().extend(package_fixture_roots_set.iter().cloned());
         }
         if let Some(scope) = conftest_scope {
             package_fixture_roots_set.extend(scope.autouse_package_roots.iter().cloned());
@@ -25924,10 +26068,18 @@ fn discover_test_files_inner(
     };
 
     let mut out = Vec::with_capacity(classified.len());
+    grouping
+        .confirmed_roots
+        .extend(confirmed.into_inner().unwrap());
     let mut hint_entries = Vec::with_capacity(classified.len());
     let mut io_heavy_files = 0usize;
     let mut cold_work_ms = 0.0f64;
     for (df, file_hints, is_io_heavy, work_ms) in classified {
+        if keep_static || file_hints.may_parametrize_package_fixture {
+            grouping
+                .confirmed_roots
+                .extend(df.package_fixture_roots.iter().cloned());
+        }
         if is_io_heavy {
             io_heavy_files += 1;
         }
@@ -25948,7 +26100,7 @@ fn discover_test_files_inner(
         },
     );
 
-    Ok((out, resolved, cache_counters))
+    Ok((out, resolved, cache_counters, grouping))
 }
 
 /// Discover test files under `targets` (files, directories, or `file::nodeid` targets) honoring
@@ -30086,6 +30238,8 @@ mod tests {
         // 4. Verify every PR #201 `ConftestFixtureSummary` / `ConftestFixtureDef` field survives
         //    strict `#[serde(deny_unknown_fields)]` JSON round-trip used by `plugin_cache.rs`.
         let sample = ConftestFixtureSummary {
+            grouping: grouping::Evidence::default(),
+            xdist_worker_unreferenced: false,
             defs: vec![ConftestFixtureDef {
                 name: "resource".to_owned(),
                 binding_name: "resource".to_owned(),
