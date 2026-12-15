@@ -28,6 +28,7 @@ use crate::tree::{
 
 mod fixture_scope;
 mod passive_provider;
+mod python_children;
 mod removed_consumers;
 
 /// Safety classification for content-addressed caching.
@@ -1726,6 +1727,7 @@ pub struct DependencyGraph {
     initializer_preamble_traces: BTreeMap<String, BTreeSet<String>>,
     /// Environment fingerprint (64-hex BLAKE3 of platform + python + lockfile + settings).
     pub env_fingerprint: String,
+    pub(crate) workspace: Option<crate::workspace::Workspace>,
     /// Project fingerprint (64-hex BLAKE3 of project identity + package roots).
     pub project_fingerprint: String,
     /// Files whose modification triggers conservative full-suite invalidation.
@@ -2061,6 +2063,11 @@ impl DependencyGraph {
         // `GraphConfig::from_project(...)` with `-c custom.ini`, `-o`, or authoritative `base_tree`).
         let tree_dsm = if !config.project_resolved {
             let detected_proj = PyrnConfig::from_tree(tree);
+            config.project.follow_python_children |= detected_proj.follow_python_children;
+            if config.project.workspace.is_none() {
+                config.project.workspace = detected_proj.workspace;
+            }
+            config.project.implicit_fixture_requests |= detected_proj.implicit_fixture_requests;
             if config.project.source_roots.is_empty() {
                 config.project.source_roots = detected_proj.source_roots;
             }
@@ -2220,10 +2227,8 @@ impl DependencyGraph {
         if let Some(path) = config.project.pytest_config_source.as_deref() {
             if let Some(raw) = tree.get(path) {
                 let options = String::from_utf8_lossy(raw).to_ascii_lowercase();
-                if options.contains("usefixtures") {
-                    config.conftest_policy = ConftestPolicy::StrictAllImports;
-                }
-                config.project.implicit_fixture_requests |= options.contains("addopts");
+                config.project.implicit_fixture_requests |=
+                    options.contains("usefixtures") || options.contains("addopts");
             } else {
                 config.project.implicit_fixture_requests = true;
             }
@@ -2271,6 +2276,11 @@ impl DependencyGraph {
                 module_to_path.insert(mod_name.clone(), winner.clone());
                 module_to_all_paths.insert(mod_name, paths);
             }
+        }
+        config.project.implicit_fixture_requests |=
+            fixture_scope::has_implicit_requests(&py_files, &module_to_all_paths);
+        if config.project.implicit_fixture_requests {
+            config.conftest_policy = ConftestPolicy::StrictAllImports;
         }
         retain_unexposed_type_registries(
             tree,
@@ -4007,11 +4017,29 @@ impl DependencyGraph {
             );
         }
 
+        // Verified children load exact source bytes as data. All other launches
+        // keep the broad execution mask and the original process taint.
+        let verified_children = python_children::verified_files(
+            tree,
+            &mut py_files,
+            dynamic,
+            &config.project,
+            &module_to_path,
+        );
         // 7. Merge dynamic traces (if provided) into forward edges & dir watchers
         let mut has_dynamic_traces = false;
         let mut file_durations_ms = BTreeMap::new();
         let mut dynamic_file_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut subprocess_test_files = BTreeSet::new();
+        let mut subprocess_test_files: BTreeSet<_> = tests_by_file
+            .keys()
+            .filter(|path| {
+                py_files
+                    .get(*path)
+                    .is_some_and(python_children::uses_launcher)
+                    && !verified_children.contains(*path)
+            })
+            .cloned()
+            .collect();
         let mut initializer_preamble_traces = BTreeMap::new();
         if let Some(dyn_idx) = dynamic
             && !dyn_idx.is_empty()
@@ -4027,6 +4055,7 @@ impl DependencyGraph {
                 .map(|(test_file, agg)| {
                     if agg.taint_reasons.contains("dynamic:subprocess.Popen")
                         && tests_by_file.contains_key(test_file)
+                        && !verified_children.contains(test_file)
                     {
                         subprocess_test_files.insert(test_file.clone());
                     }
@@ -4557,6 +4586,17 @@ impl DependencyGraph {
                             .or_else(|| dyn_idx.by_test_file.get(&t.file_path))
                     });
                     let Some(d) = dyn_entry else {
+                        if py_files
+                            .get(&t.file_path)
+                            .is_some_and(python_children::uses_launcher)
+                        {
+                            return (
+                                CacheSafety::TaintedAlwaysRun {
+                                    reasons: vec!["dynamic:unverified_python_child".to_owned()],
+                                },
+                                trace_flags,
+                            );
+                        }
                         if !t.taint_reasons.is_empty() {
                             return (
                                 CacheSafety::TaintedAlwaysRun {
@@ -4625,8 +4665,11 @@ impl DependencyGraph {
                         })
                         .cloned()
                         .collect();
-                    for r in &d.taint_reasons {
-                        taint_reasons.insert(r.clone());
+                    if !verified_children.contains(&t.file_path) {
+                        taint_reasons.extend(d.taint_reasons.iter().cloned());
+                        if self_py.is_some_and(python_children::uses_launcher) {
+                            taint_reasons.insert("dynamic:unverified_python_child".to_owned());
+                        }
                     }
                     // A warm importer may not list anything. Require an observed
                     // target even in that case and for every parameter variant.
@@ -4739,8 +4782,13 @@ impl DependencyGraph {
             global_trigger_files.insert(normalize_rel_path(extra));
         }
 
-        let env_fingerprint = compute_env_fingerprint(&config, &raw_hashes);
-        let project_fingerprint = compute_project_fingerprint(&source_roots, &raw_hashes);
+        let workspace = crate::workspace::Workspace::resolve(tree, &config.project);
+        let env_fingerprint = compute_env_fingerprint(&config, &raw_hashes, workspace.as_ref());
+        let project_fingerprint = compute_project_fingerprint(
+            &source_roots,
+            &raw_hashes,
+            crate::workspace::project_hash(tree, &config.project).as_ref(),
+        );
 
         let graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
@@ -5204,6 +5252,7 @@ impl DependencyGraph {
             passive_providers: BTreeMap::new(),
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
+            workspace,
             env_fingerprint,
             project_fingerprint,
             global_trigger_files,
@@ -5743,6 +5792,10 @@ impl DependencyGraph {
             );
         }
         graph.index_fixture_inputs(dynamic, &per_test_active_fixtures);
+        if let Some(mut workspace) = graph.workspace.take() {
+            workspace.index_consumers(&graph);
+            graph.workspace = Some(workspace);
+        }
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         graph
@@ -8219,6 +8272,18 @@ impl DependencyGraph {
         let mut triggered_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let removed_consumers =
             base.and_then(|tree| self.removed_consumers(tree, changed_specs, requested_tier));
+        let workspace_change = self.workspace.as_ref().and_then(|current| {
+            if requested_tier != ConfidenceTier::StrictImpacted
+                || !semantic_specs
+                    .iter()
+                    .any(|(path, _, _)| crate::workspace::is_manifest(path))
+            {
+                return None;
+            }
+            let mut old = current.previous(base?, &self.config.project)?;
+            old.index_consumers(self);
+            Some((current, old))
+        });
         let mut effective_helm_roots = self.helm_chart_roots.clone();
         if self.config.trusted_helm_chart_roots.is_none() {
             for (changed, changed_syms, _) in &semantic_specs {
@@ -8242,6 +8307,20 @@ impl DependencyGraph {
             if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
                 && self.is_global_trigger(changed)
             {
+                if crate::workspace::is_manifest(changed)
+                    && !matches!(changed_syms, ChangedSymbols::Deleted)
+                    && let Some((current, old)) = &workspace_change
+                {
+                    for file in self.tests_by_file.keys() {
+                        if current.fingerprint(file) != old.fingerprint(file) {
+                            impacted_map
+                                .entry(file.clone())
+                                .or_default()
+                                .insert(format!("workspace:{changed}"));
+                        }
+                    }
+                    continue;
+                }
                 effective_tier = ConfidenceTier::FullVerified;
                 full_fallback_reasons.push(format!("global trigger modified: {changed}"));
                 continue;
@@ -13703,7 +13782,11 @@ pub(crate) fn edge_is_only_repo_asset(detail: &EdgeDetail) -> bool {
         })
 }
 
-fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, String>) -> String {
+fn compute_env_fingerprint(
+    config: &GraphConfig,
+    raw_hashes: &BTreeMap<String, String>,
+    workspace: Option<&crate::workspace::Workspace>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_ENV_FP.as_bytes());
     hasher.update(b"\0");
@@ -13729,6 +13812,11 @@ fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, S
     ];
     for key_file in FIXED_ENV_FILES {
         if let Some(h) = raw_hashes.get(*key_file) {
+            let h = match (workspace, *key_file) {
+                (Some(w), "uv.lock") => &w.shared,
+                (Some(w), "pyproject.toml") => &w.project,
+                _ => h,
+            };
             hasher.update(key_file.as_bytes());
             hasher.update(b"=");
             hasher.update(h.as_bytes());
@@ -13749,6 +13837,7 @@ fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, S
 fn compute_project_fingerprint(
     source_roots: &[String],
     raw_hashes: &BTreeMap<String, String>,
+    workspace_project: Option<&String>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_PROJECT_FP.as_bytes());
@@ -13767,6 +13856,10 @@ fn compute_project_fingerprint(
         "setup.cfg",
     ] {
         if let Some(h) = raw_hashes.get(cfg_file) {
+            let h = match (workspace_project, cfg_file) {
+                (Some(project), "pyproject.toml") => project,
+                _ => h,
+            };
             hasher.update(cfg_file.as_bytes());
             hasher.update(b"=");
             hasher.update(h.as_bytes());

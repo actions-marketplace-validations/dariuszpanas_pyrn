@@ -118,9 +118,9 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 !!! note "New in 0.7.0"
     [Strict selection](changelog.md#070-2026-12-14) can now run just the tests that
     request a changed fixture provider, even when they share a file with other tests.
-    The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` for this optimization.
-    Keep your suite's usual plugins enabled if it relies on them. In that case,
-    PyRN can still narrow by file.
+    Keep your suite's usual plugins enabled. PyRN checks the interpreter used by
+    `run` for installed plugins. Pass that interpreter to `plan` to check the
+    same environment without executing Python.
 
 For example, a fixture in `tests/conftest.py` can import a function that returns
 a scalar value.
@@ -145,19 +145,42 @@ def test_plain():
     assert True
 ```
 
-Look for `impact.selected_nodeids_by_file` in `pyrn plan --base HEAD --json`.
-Only partially selected files appear in this map. PyRN follows fixture requests
-through other fixtures and includes autouse fixtures for every applicable test.
-The runner keeps the cache entries and traces of unaffected siblings. For
-more precise evidence, use `--trace-granularity symbol` on the baseline run.
-File-level traces and observed startup reads can keep the entire file selected.
+Run the suite once on the baseline, then edit the provider before planning.
+Use the same interpreter for all three commands.
 
-This applies to simple, function-scoped fixtures and plain tests. A top-level
-named import also requires evidence from both revisions that the provider has
-the same exports and only defines scalar constants or simple functions returning
-literals. Imports with startup effects, dynamic fixture requests, overrides,
-parametrization, shared lifetimes, explicit plugins and `addopts` can still
-select whole files.
+```sh
+pyrn run --python .venv/bin/python --cache --trace-out ../baseline.json
+pyrn plan --python .venv/bin/python --base HEAD --trace-in ../baseline.json --json
+pyrn run --python .venv/bin/python --cache --base HEAD
+```
+
+Look for `impact.selected_nodeids_by_file` in the plan. Only partially selected
+files appear in this map. PyRN follows fixture requests through other fixtures
+and includes autouse fixtures for every applicable test. The runner keeps
+the cache entries and traces of unaffected siblings.
+
+!!! note "New in 0.7.0"
+    Both file and symbol traces can distinguish the Python loader reading an
+    eagerly imported module from a test reading its source. The trace keeps
+    the raw observations. A real source read or function call keeps that
+    dependency. Older traces without this evidence can select more tests.
+
+This applies to simple, function-scoped fixtures and plain tests. A named
+import can pass through re-exports and functions that combine arguments and
+scalar values. For eager imports, PyRN checks both revisions for the same
+exports, unchanged imports and no other startup work. Use `--base` for that
+comparison. A list of `--changed` paths alone cannot establish it. Startup
+effects, dynamic requests, overrides, parametrization, shared lifetimes and
+incomplete traces keep the affected files together.
+
+The CLI permits individual selection when plugin autoload is disabled with
+`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` or when it verifies an isolated CPython
+environment has no `pytest11` entry points. Without `--python`, a plan has
+no interpreter inventory. Extra plugins, ambiguous search paths, executable
+path configuration, hooks and options such as `usefixtures` can introduce
+implicit requests. In those cases, PyRN also keeps fixture-local imports
+for files with no explicit fixture parameters. A running daemon can have
+plugins loaded before the inventory changed, so it keeps the broader scope.
 
 ### When a shared import selects most of the suite
 
@@ -257,7 +280,7 @@ def test_icon():
 ```
 
 This narrower rule requires plain tests without arguments and only fixed reads.
-The CLI also needs `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra plugins.
+The CLI also needs [evidence that no external plugins are active](#selecting-individual-fixture-consumers).
 External hooks can call the helper through `item.module`. PyRN keeps the directory
 dependency when plugins, imports of the test module, dynamic execution or other
 possible callers prevent it from proving isolation. For a helper shared across modules, put the
@@ -289,7 +312,7 @@ The embedded worker (`pyrn_worker.py`) and standalone pytest plugin
      and indexed file contents still affect test selection and cache keys.
    - Records `dynamic:subprocess.Popen` when a test or its collection code launches a child.
      Since 0.6.0, the tracer omits command arguments, including inline scripts. Files opened by the
-     traced Python process still appear in `read_assets`. Child reads are unknown, so
+     traced Python process still appear in `read_assets`. By default child reads are unknown, so
      the test stays out of the result cache and TIA selects its file for any change
      that survives `tia_exclude`. Earlier trace snapshots can contain command arguments.
      Use a fresh cache and omit `--trace-in` when regenerating those snapshots.
@@ -297,6 +320,84 @@ The embedded worker (`pyrn_worker.py`) and standalone pytest plugin
 - **In-place `os.environ` / `os.environb` read proxy (`DynamicTraceFile` schema v2)**:
    - Wraps `type(os.environ).__getitem__`, `__iter__`, and `copy` in place without replacing `os.environ` or `os.environb`, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.
    - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, `k in os.environ`, and POSIX `os.environb` / `os.getenvb` as a sorted set of variable **names** only (`env_vars_read: ["FOO", "BAR"]`, including missing `KeyError` lookups, canonicalizing Windows keys and `env_allowlist_prefixes` case-insensitively, factoring per-file shared reads into `DynamicTraceFile::file_shared`, and **never** writing raw environment secret values to `--trace-out` or `dynamic_traces.json`; current `SET:<val>` vs `UNSET` state is hashed in memory during cache-key construction). Emits fail-closed `dynamic:environ_iter` / `dynamic:environ_bytes` taints on bulk iteration/copy or non-UTF-8 byte keys while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
+
+### Isolated Python children
+
+[New in 0.7.0](changelog.md#070-2026-12-14). A test that runs a small Python command can
+reuse a passing result when PyRN can verify everything the child read. Install
+the PyRN wheel alongside pytest in a clean CPython 3.12+ environment. Enable
+the option in `.pyrn.toml` and run from the project root.
+
+```toml
+[runner]
+follow_python_children = true
+```
+
+For example, put `Ada` in `name.txt` and save this command as `greet.py`.
+
+```python
+from pathlib import Path
+import sys
+
+print(Path(sys.argv[1]).read_text(encoding="utf-8").strip())
+```
+
+Save the test in its own `test_greet.py`.
+
+```python
+from pyrn.child import run_module
+
+def test_greet():
+    result = run_module("greet", "name.txt")
+    assert result.stdout.strip() == "Ada"
+```
+
+```sh
+python -m pytest -q
+pyrn run --cache --trace-granularity symbol --trace-out ../trace.json
+pyrn plan --trace-in ../trace.json --changed name.txt
+pyrn run --cache
+```
+
+Both runners execute the same child. A change to the command or its input selects
+the test. An edit covered only by a different test can skip it. The usual
+[unknown-path policy](#unknown-path-policy-and-deletions) still applies.
+
+- `run_module("tools.greet", "name.txt")` executes exactly `tools/greet.py`.
+  `run_script("tools/greet.py", "name.txt")` takes the path directly. Each
+  returns a `subprocess.CompletedProcess` with captured UTF-8 text and raises
+  `CalledProcessError` on failure unless you set `check=False`.
+- The interpreter starts in isolated mode with site processing disabled.
+  The launcher compiles the named source directly, bypassing package initializers,
+  import search and cached bytecode for that file. The project and installed
+  packages are unavailable for imports. Use a normal subprocess when the test
+  needs normal Python package startup.
+- For verification, use a single plain test with a direct import, one assignment
+  calling the launcher with at most 16 literal string arguments after the entry
+  point, then simple assertions on `stdout`, `stderr` or `returncode`. Both test
+  and command must fit in 64 KiB each. Supported commands use straight-line
+  assignments, `sys.argv` indexing, `Path(...).read_text()` or `open(...).read()`,
+  simple string operations, JSON conversion and printing. A parameterless
+  `main()` and an `if __name__ == "__main__"` guard are supported.
+- The launcher records up to eight distinct data files of at most 1 MiB each.
+  Use regular project files with relative ASCII paths of up to 240 characters,
+  using letters, digits, underscores, hyphens, periods and forward slashes.
+  Symlinks, directory enumeration, environment reads, external data and
+  grandchildren prevent reuse.
+
+The embedded worker pairs a PEP 578 process event with the successful
+`subprocess.run` return observed through PEP 669. The child installs its own
+audit hook before executing the command. Traces retain the process event,
+the actual input paths in `read_assets` and SHA-256 digests in
+`verified_python_child`. The receipt omits arguments, environment values
+and captured output. Treat file names and digests as potentially sensitive.
+
+PyRN checks the complete receipt against the current tree when planning and
+when reading or seeding the cache. Missing or stale evidence, failed launches,
+partial startup, other process events, and unsupported code keep the conservative
+rerun. An executable `.pth` overlay in a temporary environment can also prevent
+verification. Ordinary subprocesses and traces from the standalone pytest
+plugin retain their existing behavior.
 
 ### Sharing traces
 
@@ -342,6 +443,27 @@ Modifying, adding, or deleting any of these paths unconditionally escalates `eff
 
 Exception for linter-only edits: when a modification to `pyproject.toml` touches only pure linter/formatter `[tool.*]` tables (`ruff`, `black`, `isort`, `mypy`, `pyright`, `flake8`, `pylint`, `bandit`, `typos`, `codespell`, `pre-commit`, `pydocstyle`, `yapf`, `interrogate`) or an edit to an inactive `setup.cfg` touches only exact-case linter sections (comparing all other lines verbatim), `pyrn` classifies the diff as `ChangedSymbols::NonGlobalAssetOnly`—suppressing global `full_verified` fallback while still selecting any tests with explicit static or dynamic asset edges reading that config file.
 
+### Workspace dependency changes
+
+[New in 0.7.0](changelog.md#070-2026-12-14). With [isolated uv workspaces](configuration.md#isolated-uv-workspaces)
+enabled, strict `pyrn plan --base`, `pyrn run --tia --base` and embedded plans
+with both trees resolve the root manifest and lock separately on each revision.
+PyRN follows group includes, runtime, development and optional dependency edges,
+including transitive dependencies. It compares the [same fingerprints](caching.md#workspace-dependency-keys)
+used for cache lookup. A private dependency change selects the owning member,
+tests outside declared members, and tests with evidence of cross-member imports,
+manifest reads or unresolved file access. A selected file reports
+`workspace:uv.lock` or `workspace:pyproject.toml`.
+
+Shared dependencies, root project dependencies, default or unassigned groups,
+pytest and plugin packages, and changes to build, source or test settings retain
+global invalidation. Marker-bearing requirements and their reachable packages
+are shared across environments. PyRN never drops a branch based on the host OS.
+The supported lock format is uv version 1, revisions 1 through 5, with a single
+locked record per normalized distribution name. Missing references, split
+resolutions, unsupported lock or workspace layouts, incomplete inputs,
+`extra_full_triggers`, and a path list without a base keep the full fallback.
+
 ### Unknown-path policy and deletions
 
 !!! note "New in 0.7.0"
@@ -350,8 +472,8 @@ Exception for linter-only edits: when a modification to `pyproject.toml` touches
     `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
     import graph and the remaining files. This requires an isolated deletion of
     regular Python files, including their tests, with no unaccounted collection
-    effects. The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra
-    plugins, since external hooks can import removed helpers. Mixed edits,
+    effects. The CLI checks for [external plugins](#selecting-individual-fixture-consumers)
+    because hooks can import removed helpers. Mixed edits,
     dynamic lookups or incomplete history retain the conservative fallback.
     Listing removed paths with `--changed` alone gives
     PyRN no evidence about their former consumers.

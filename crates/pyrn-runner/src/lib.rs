@@ -54,6 +54,7 @@ pub use discovery::{
 };
 pub use env_fp::{
     InterpreterEnvFingerprint, compute_interpreter_env_fingerprint, resolve_python_exe_for_project,
+    verified_empty_pytest_plugins,
 };
 pub use isolation::{
     CacheLayout, CoverageReportKind, CoverageReportOutcome, EMBEDDED_TRACE_PLUGIN_PY,
@@ -224,6 +225,21 @@ pub fn open_cas_cache_recovering(path: &Path) -> Result<CasTestCache> {
             CasTestCache::open(path)
         }
         Err(err) => Err(err),
+    }
+}
+
+// Exported traces must carry the same startup evidence as cache-seeding runs.
+// A warm daemon may already have loaded its pytest configuration.
+fn extend_trace_plan(config: &mut RunConfig, graph: &DependencyGraph, daemon: bool) {
+    let mut plan = graph.fixture_trace_plan();
+    if !daemon && graph.has_isolated_workspace() {
+        plan.insert("\0workspace-config:v1".to_owned(), Vec::new());
+    }
+    if !plan.is_empty() {
+        config
+            .reflect_symbol_lines
+            .get_or_insert_with(|| graph.collect_reflect_symbol_lines())
+            .extend(plan);
     }
 }
 
@@ -498,6 +514,15 @@ pub async fn execute_unified_run_with_env(
         let emit_ndjson = run_cfg.ndjson;
         let mut exec_cfg = run_cfg.clone();
         exec_cfg.ndjson = emit_ndjson && !opts.daemon;
+        // Standalone trace exports are also consumed by `plan --trace-in`.
+        // Without this evidence the worker retains ordinary file-wide reads.
+        if opts.trace_out.is_some()
+            && let Ok(tree) = InMemoryTree::load_from_fs(&project_root)
+        {
+            let graph =
+                DependencyGraph::build(&tree, None, GraphConfig::from_project(cand_pyrn_cfg));
+            extend_trace_plan(&mut exec_cfg, &graph, opts.daemon);
+        }
         let (mut report, streamed_live) = if opts.daemon {
             let rep = execute_via_daemon(&exec_cfg).await?;
             if !exec_cfg.trace {
@@ -751,13 +776,22 @@ pub async fn execute_unified_run_with_env(
     }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
-    // Runtime additions can request fixtures outside the source-level closure.
-    if env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
+    // A running daemon may have loaded plugins before the current on-disk
+    // inventory or client environment. Its startup contract omits that list.
+    if use_daemon
         || env_addopts.is_some_and(|v| !v.is_empty())
         || !effective_discovery.usefixtures.is_empty()
         || !effective_discovery.active_plugins.is_empty()
+        || discovery::requests_plugin(&run_cfg.extra_pytest_args)
         || effective_discovery.doctest_modules
         || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
+        || (env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
+            && !verified_empty_pytest_plugins(
+                &project_root,
+                &run_cfg.python_exe,
+                &env_map,
+                &effective_discovery.extra_pythonpath,
+            ))
     {
         base_graph_cfg.project.implicit_fixture_requests = true;
     }
@@ -1076,8 +1110,11 @@ pub async fn execute_unified_run_with_env(
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
-    let auth_cfg_digest =
-        compute_authoritative_config_digest(base_config_tree_opt.as_ref().unwrap_or(&tree));
+    let workspace = (graph.has_isolated_workspace() && !use_daemon).then_some(&pyrn_cfg);
+    let auth_cfg_digest = compute_authoritative_config_digest(
+        base_config_tree_opt.as_ref().unwrap_or(&tree),
+        workspace,
+    );
     let auth_base_dir_for_fp = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
     let mut scoped_verify_outputs = BTreeSet::new();
     let runtime_fp_opt = if opts.cache
@@ -1109,6 +1146,7 @@ pub async fn execute_unified_run_with_env(
             &effective_interp_env,
             Some(&indexed_repo_files),
             &verified_outputs,
+            workspace,
         );
         if let Some((evidence, runtime_fp)) = computed {
             let interp_fp = evidence.interpreter;
@@ -1759,6 +1797,9 @@ pub async fn execute_unified_run_with_env(
         } else if exec_cfg.trace && exec_cfg.trace_symbols {
             exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
         }
+        if exec_cfg.trace {
+            extend_trace_plan(&mut exec_cfg, &graph, use_daemon);
+        }
         let can_stream_cold_live =
             emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
         exec_cfg.ndjson = can_stream_cold_live;
@@ -2191,7 +2232,9 @@ pub async fn execute_unified_run_with_env(
         for tr in &report.traces {
             let base = base_nodeid(&tr.nodeid);
             traced_bases.insert(base.clone());
-            if !tr.taint_reasons.is_empty() {
+            // A complete child receipt still carries its process audit event.
+            // The rebuilt graph must verify it before a seed can be eligible.
+            if !tr.taint_reasons.is_empty() && !tr.has_only_child_launch_taints() {
                 dynamic_taint_by_base.insert(base);
             }
         }
@@ -3158,6 +3201,7 @@ fn hash_explicit_pytest_configs(
         env_addopts_tokens,
         extra_pytest_args,
         indexed_repo_py_files,
+        None,
     )
 }
 
@@ -3168,6 +3212,7 @@ fn hash_explicit_pytest_configs_with_auth_base(
     env_addopts_tokens: &[String],
     extra_pytest_args: &[String],
     indexed_repo_py_files: Option<&BTreeSet<String>>,
+    workspace: Option<&PyrnConfig>,
 ) -> (bool, Option<String>) {
     let mut explicit_cfg_paths: Vec<PathBuf> = Vec::new();
     let mut override_pythonpaths: Vec<String> = Vec::new();
@@ -3281,6 +3326,16 @@ fn hash_explicit_pytest_configs_with_auth_base(
                 hasher.update(&(loc.len() as u64).to_le_bytes());
                 hasher.update(loc.as_bytes());
             }
+            // Private group rows are already covered by the member keys.
+            // Keep explicit configs and every pytest setting byte-sensitive
+            // outside the opt-in workspace contract.
+            let bytes = if let Some(config) = workspace
+                && auto_cfg == auto_detect_canon.join("pyproject.toml")
+            {
+                pyrn_core::workspace::pytest_config_projection(&bytes, config).unwrap_or(bytes)
+            } else {
+                bytes
+            };
             hasher.update(&(bytes.len() as u64).to_le_bytes());
             hasher.update(&bytes);
         }
@@ -3683,6 +3738,7 @@ pub(crate) fn compute_runtime_env_fingerprint(
         env_map,
         indexed_repo_py_files,
         &BTreeSet::new(),
+        None,
     )
 }
 
@@ -3712,6 +3768,7 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
     verified_outputs: &BTreeSet<String>,
+    workspace: Option<&PyrnConfig>,
 ) -> Option<(env_fp::InterpreterFingerprintEvidence, String)> {
     let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
     let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs_with_auth_base(
@@ -3721,6 +3778,7 @@ fn compute_runtime_env_fingerprint_with_auth_base(
         &env_addopts_tokens,
         extra_pytest_args,
         indexed_repo_py_files,
+        workspace,
     );
     if !config_file_fp_valid {
         return None;
@@ -3797,7 +3855,10 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     Some((evidence, rt_fp))
 }
 
-fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
+fn compute_authoritative_config_digest(
+    cfg_tree: &InMemoryTree,
+    workspace: Option<&PyrnConfig>,
+) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"pyrn.auth-root-cfg.v1\0");
     for rel in pyrn_core::AUTHORITATIVE_CONFIG_PATHS {
@@ -3805,6 +3866,21 @@ fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
         h.update(rel.as_bytes());
         match cfg_tree.get(rel) {
             Some(bytes) => {
+                // Git can store LF for a CRLF checkout. Normalize only PyRN's
+                // own parsed settings here. File dependency edges stay raw.
+                let projection = workspace.and_then(|config| match *rel {
+                    "pyproject.toml" => {
+                        pyrn_core::workspace::pytest_config_projection(bytes, config)
+                    }
+                    ".pyrn.toml" | "pyrn.toml" => Some(
+                        std::str::from_utf8(bytes)
+                            .ok()?
+                            .replace("\r\n", "\n")
+                            .into_bytes(),
+                    ),
+                    _ => None,
+                });
+                let bytes = projection.as_deref().unwrap_or(bytes);
                 h.update(&[1u8]);
                 h.update(&(bytes.len() as u64).to_le_bytes());
                 h.update(bytes);
@@ -4101,6 +4177,7 @@ fn trace_graph_inputs_changed(
             || prev.markers != tr.markers
             || prev.executed_py_files != tr.executed_py_files
             || prev.executed_symbols != tr.executed_symbols
+            || prev.verified_fixture_imports != tr.verified_fixture_imports
             || prev.verified_reexport_bindings != tr.verified_reexport_bindings
             || prev.verified_type_registries != tr.verified_type_registries
             || prev.verified_dataclass_field_reads != tr.verified_dataclass_field_reads
@@ -4111,6 +4188,7 @@ fn trace_graph_inputs_changed(
             || prev.metadata_inventory_dirs != tr.metadata_inventory_dirs
             || prev.finder_dirs != tr.finder_dirs
             || prev.verified_run_module != tr.verified_run_module
+            || prev.verified_python_child != tr.verified_python_child
             || prev.metadata_root_absent != tr.metadata_root_absent
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
@@ -5151,6 +5229,11 @@ fn compute_project_fp_prefix(tree: &InMemoryTree, project: &PyrnConfig) -> Strin
         "setup.cfg",
     ] {
         if let Some(h) = tree.raw_blob_hash(cfg_file) {
+            let h = if cfg_file == "pyproject.toml" {
+                pyrn_core::workspace::project_hash(tree, project).unwrap_or(h)
+            } else {
+                h
+            };
             hasher.update(cfg_file.as_bytes());
             hasher.update(b"=");
             hasher.update(h.as_bytes());
@@ -5308,6 +5391,8 @@ fn merge_traces_union_non_destructive(
             prev.duration_ms = tr.duration_ms;
             prev.executed_py_files = merged_py;
             prev.executed_symbols = merged_syms;
+            prev.verified_fixture_imports
+                .retain(|path| tr.verified_fixture_imports.contains(path));
             prev.verified_reexport_bindings
                 .retain(|binding| tr.verified_reexport_bindings.contains(binding));
             prev.verified_type_registries
@@ -5335,6 +5420,7 @@ fn merge_traces_union_non_destructive(
         prev.metadata_inventory_dirs.clear();
         prev.finder_dirs.clear();
         prev.verified_run_module = None;
+        prev.verified_python_child = None;
         if std::mem::take(&mut prev.metadata_root_absent) {
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &[".".to_owned()]);
         }
@@ -7145,6 +7231,7 @@ mod cas_config_tests {
             listed_dirs: vec!["data".to_owned()],
             finder_dirs: Vec::new(),
             verified_run_module: None,
+            verified_python_child: None,
             verified_item_inputs: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
@@ -7154,6 +7241,7 @@ mod cas_config_tests {
             taint_reasons: vec!["dynamic:t1".to_owned()],
             verified_dataclass_field_reads: BTreeSet::new(),
             verified_direct_params: BTreeSet::from(["value".to_owned(), "previous".to_owned()]),
+            verified_fixture_imports: BTreeSet::from(["shared.py".to_owned(), "old.py".to_owned()]),
             verified_reexport_bindings: BTreeSet::from([
                 "shared".to_owned(),
                 "previous".to_owned(),
@@ -7202,6 +7290,7 @@ mod cas_config_tests {
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
             finder_dirs: vec!["data/sub".to_owned()],
             verified_run_module: None,
+            verified_python_child: None,
             verified_item_inputs: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
@@ -7211,6 +7300,7 @@ mod cas_config_tests {
             taint_reasons: vec!["dynamic:t2".to_owned()],
             verified_dataclass_field_reads: BTreeSet::new(),
             verified_direct_params: BTreeSet::from(["value".to_owned(), "incoming".to_owned()]),
+            verified_fixture_imports: BTreeSet::from(["shared.py".to_owned(), "new.py".to_owned()]),
             verified_reexport_bindings: BTreeSet::from([
                 "shared".to_owned(),
                 "incoming".to_owned(),
@@ -7265,6 +7355,10 @@ mod cas_config_tests {
             vec!["data/new.conf", "data/old.conf"]
         );
         assert_eq!(mix.listed_dirs, vec!["data", "data/sub"]);
+        assert_eq!(
+            mix.verified_fixture_imports,
+            BTreeSet::from(["shared.py".to_owned()])
+        );
         assert!(mix.metadata_inventory_dirs.is_empty());
         assert!(mix.finder_dirs.is_empty());
         assert_eq!(

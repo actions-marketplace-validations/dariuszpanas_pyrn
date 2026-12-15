@@ -47,6 +47,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
 | `xdist_worker_id` | `[runner]` | `bool` | `false` | Set `PYTEST_XDIST_WORKER=gw<slot>` before worker startup. See [per-worker resources](ci-adoption.md#per-worker-resources). |
+| `follow_python_children` | `[runner]` | `bool` | `false` | Verify input files for supported [isolated Python children](tia.md#isolated-python-children) launched through the wheel's `pyrn.child` API. [New in 0.7.0](changelog.md#070-2026-12-14). |
 | `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
 | `pure_collection_hooks` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in repository-relative paths to deterministic `conftest.py` or pytest plugin modules whose collection/startup hooks are pure functions of the repository files and hashed environment. Required before `--cache` caches zero-item collection results (`collection_empty_cache`) when custom repository hooks or impure `conftest.py` modules are active. Paths outside the repository or using `..` traversal are rejected. |
 | `verify_cache_output_paths` | top-level, `[runner]` | `list[str]` | `[]` | Exact repository-relative paths to Git-ignored regular text outputs whose contents may change between Verify runs. Applies to cold Verify result caching for plain project-root editable installs. |
@@ -82,6 +83,42 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
     and changes that make a path ineligible affect the Verify cache partition. Opaque startup
     uses full content hashing or disables result caching when startup cannot be fingerprinted.
     While the setting is active for a run, pyrn collects empty files directly.
+
+### Isolated uv workspaces
+
+[New in 0.7.0](changelog.md#070-2026-12-14). By default a root dependency change runs the
+whole suite. If a workspace enforces private dependency boundaries, declare every
+non-root member in `.pyrn.toml` and list the root dependency groups each member uses.
+
+```toml
+[workspace]
+isolated = true
+shared_packages = ["company-test-hooks"]
+
+[workspace.members]
+"packages/cli" = ["command-line"]
+"packages/api" = []
+```
+
+This example assigns the root `command-line` group and its included groups to the CLI.
+The API still owns its locked runtime dependencies. Both members depend on the shared
+test hooks. Use `[tool.pyrn.workspace]` and `[tool.pyrn.workspace.members]` when
+placing the same settings in the root `pyproject.toml`.
+
+Only enable this when tests and fixtures cannot rely on another member's private
+packages, including through optional imports, environment inspection or startup
+hooks. Declare all globally visible packages in `shared_packages`, including any
+plugins with distribution names unrelated to pytest. PyRN uses your declaration
+for selection and caching. It does not install packages or create separate virtual
+environments. A wrong declaration can skip affected tests.
+
+Use exact, non-overlapping, repository-relative paths. The root uv workspace must
+list matching directories or one-level globs such as `packages/*`. Each member
+needs a `pyproject.toml` with a static project name matching its locked editable or
+virtual path. Keep the lock current. Use a trusted base with the same declaration
+and disable pytest plugin autoload (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`) when no
+external hooks are needed. Without evidence that collection is isolated, the
+[workspace checks](tia.md#workspace-dependency-changes) keep the global fallback.
 
 ### Worker identity
 

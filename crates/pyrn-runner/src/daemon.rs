@@ -1067,6 +1067,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         extra_pytest_args: initial_worker_args,
         env_addopts_forwarded: true,
         xdist_worker_id: pyrn_cfg.xdist_worker_id,
+        follow_python_children: pyrn_cfg.follow_python_children,
         capture_boot_trace: true,
         metadata_root_watch: false,
         reflect_symbol_lines: None,
@@ -2069,6 +2070,7 @@ async fn execute_daemon_run_locked(
     let flags_changed = effective_config_file != rt.active_config_file
         || effective_raw_extra_args != rt.active_extra_pytest_args
         || rt.pyrn_cfg.xdist_worker_id != rt.spawn_spec.xdist_worker_id
+        || rt.pyrn_cfg.follow_python_children != rt.spawn_spec.follow_python_children
         || params.passthrough_stdout != rt.active_passthrough_stdout;
     // When `--cov` is requested on a pool that already imported repo modules in an earlier run,
     // recycle fresh workers so module-level `def`/`class`/import lines are accurately measured.
@@ -2121,6 +2123,7 @@ async fn execute_daemon_run_locked(
         rt.spawn_spec.extra_pytest_args = effective_worker_args;
         rt.spawn_spec.env_addopts_forwarded = true;
         rt.spawn_spec.xdist_worker_id = rt.pyrn_cfg.xdist_worker_id;
+        rt.spawn_spec.follow_python_children = rt.pyrn_cfg.follow_python_children;
         rt.spawn_spec.cov_branch = cov_branch;
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
         rt.spawn_spec.env_overrides = req_env_overrides.clone();
@@ -2678,6 +2681,39 @@ async fn broadcast_invalidate_all(
     Ok(refreshed)
 }
 
+fn resolve_daemon_connection(
+    state_path: &Path,
+    state: &DaemonStateFile,
+    connection: Result<std::io::Result<TcpStream>, tokio::time::error::Elapsed>,
+) -> Result<TcpStream> {
+    match connection {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            let _ = fs::remove_file(state_path);
+            bail!(
+                "cleaned up stale daemon state file at {} (daemon pid={} on {}:{} is not running): {err}",
+                state_path.display(),
+                state.pid,
+                state.host,
+                state.port
+            );
+        }
+        Ok(Err(err)) => Err(err)
+            .with_context(|| format!("connect to warm daemon on {}:{}", state.host, state.port)),
+        Err(_) => bail!(
+            "timed out connecting to warm daemon on {}:{} (pid={})",
+            state.host,
+            state.port,
+            state.pid
+        ),
+    }
+}
+
 async fn send_daemon_request_with_timeout(
     state_path: &Path,
     connect_timeout: Duration,
@@ -2732,42 +2768,12 @@ async fn send_daemon_request_with_timeout(
             state_path.display()
         );
     }
-    let mut stream = match tokio::time::timeout(
+    let connection = tokio::time::timeout(
         connect_timeout,
         TcpStream::connect((state.host.as_str(), state.port)),
     )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(err))
-            if matches!(
-                err.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
-            ) =>
-        {
-            let _ = fs::remove_file(state_path);
-            bail!(
-                "cleaned up stale daemon state file at {} (daemon pid={} on {}:{} is not running): {err}",
-                state_path.display(),
-                state.pid,
-                state.host,
-                state.port
-            );
-        }
-        Ok(Err(err)) => {
-            return Err(err).with_context(|| {
-                format!("connect to warm daemon on {}:{}", state.host, state.port)
-            });
-        }
-        Err(_) => {
-            bail!(
-                "timed out connecting to warm daemon on {}:{} (pid={})",
-                state.host,
-                state.port,
-                state.pid
-            );
-        }
-    };
+    .await;
+    let mut stream = resolve_daemon_connection(state_path, &state, connection)?;
     let _ = stream.set_nodelay(true);
 
     let req = make_req(state.auth_token);
@@ -3037,6 +3043,43 @@ async fn write_daemon_resp(
 mod tests {
     use super::*;
     use crate::discovery::scan_repo_fingerprint_excluding;
+
+    #[tokio::test]
+    async fn daemon_cleans_up_only_definitive_connection_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("daemon.json");
+        let state = DaemonStateFile {
+            pid: 999_999,
+            host: "127.0.0.1".to_owned(),
+            port: 12345,
+            auth_token: "dead".to_owned(),
+            project_root: tmp.path().to_string_lossy().into_owned(),
+            role: SlotRole::Agent,
+            workers: 1,
+        };
+        let contents = serde_json::to_vec(&state).unwrap();
+        // A closed loopback port can time out under load. Exercise both outcomes directly.
+        for kind in [ErrorKind::ConnectionRefused, ErrorKind::AddrNotAvailable] {
+            fs::write(&path, &contents).unwrap();
+            let err = resolve_daemon_connection(&path, &state, Ok(Err(kind.into()))).unwrap_err();
+            assert!(
+                err.to_string().contains("cleaned up stale daemon state"),
+                "{err:#}"
+            );
+            assert!(!path.try_exists().unwrap(), "{kind:?}");
+        }
+
+        fs::write(&path, &contents).unwrap();
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionReset] {
+            let err = resolve_daemon_connection(&path, &state, Ok(Err(kind.into()))).unwrap_err();
+            assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+            assert_eq!(fs::read(&path).unwrap(), contents);
+        }
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending()).await;
+        let err = resolve_daemon_connection(&path, &state, elapsed).unwrap_err();
+        assert!(err.to_string().contains("timed out connecting"), "{err:#}");
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
 
     #[test]
     fn pr94_in_repo_cache_dir_and_runtime_env_paths_are_excluded_without_excluding_repo_root() {
