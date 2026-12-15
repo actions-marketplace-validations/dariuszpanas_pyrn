@@ -17,8 +17,8 @@ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum, error
 use clap_complete::Shell;
 use presentation::{RichOutput, TracebackStyle};
 use pyrn_core::git_replay::{
-    GitBaseConfigSnapshot, git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
-    load_git_base_config_snapshot,
+    GitBaseConfigSnapshot, git_changed_specs_with_deletion_base,
+    git_paths_indicated_django_at_base, load_git_base_config_snapshot,
 };
 use pyrn_core::graph::is_django_synthetic_path_for_tree;
 use pyrn_core::{
@@ -1592,6 +1592,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
     let mut authoritative_config: Option<PyrnConfig> = None;
     let mut trusted_is_django_project = false;
     let plan_cwd = std::env::current_dir().ok();
+    let mut deletion_base = None;
     let explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
         let mut specs: Vec<ChangedFileSpec> = changed_files
             .iter()
@@ -1656,13 +1657,21 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             GitBaseConfigSnapshot::EmptyTree => cand_cfg.clone(),
             GitBaseConfigSnapshot::UnresolvableBase(msg) => anyhow::bail!("{msg}"),
         };
-        let diff = git_changed_specs_with_base_signals(&project_root, base_ref, &eff_cfg)?;
+        let (diff, base) =
+            git_changed_specs_with_deletion_base(&project_root, base_ref, &eff_cfg, &tree)?;
+        deletion_base = base;
         trusted_is_django_project = diff.base_indicated_django;
         Some(diff.specs)
     } else {
         None
     };
 
+    // Static planning cannot inspect the worker's installed pytest11 hooks.
+    if std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(|v| v.is_empty()) {
+        authoritative_config
+            .get_or_insert(cand_cfg)
+            .implicit_fixture_requests = true;
+    }
     let mut opts = PlanOptions {
         tier,
         role,
@@ -1686,7 +1695,12 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         opts.django_settings_module = dsm;
     }
 
-    let plan = plan_python_tests(None, &tree, dynamic.as_ref(), &opts);
+    let plan = plan_python_tests(
+        deletion_base.as_ref().map(|b| b as &dyn TreeSource),
+        &tree,
+        dynamic.as_ref(),
+        &opts,
+    );
     let receipt_bytes = plan.receipt.to_bounded_json();
 
     if let Some(ref receipt_path) = args.receipt_out {
@@ -2078,6 +2092,7 @@ tainted_fixtures = [\"live_server\"]\n\
 \n\
 [runner]\n\
 worker_mem_mb = 300\n\
+# xdist_worker_id = true  # Export PYTEST_XDIST_WORKER=gw<slot> for per-worker resources\n\
 pure_autouse_guards = []\n\
 serial_markers = []\n"
             );

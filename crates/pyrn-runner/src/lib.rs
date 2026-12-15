@@ -97,8 +97,8 @@ use pyrn_core::cache::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
 use pyrn_core::git_replay::{
-    GitBaseConfigSnapshot, git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
-    load_git_base_config_snapshot,
+    GitBaseConfigSnapshot, git_changed_specs_with_deletion_base,
+    git_paths_indicated_django_at_base, load_git_base_config_snapshot,
 };
 use pyrn_core::graph::{
     ChangedFileSpec, DependencyGraph, EdgeKind, GraphConfig, ImpactResult,
@@ -481,7 +481,7 @@ pub async fn execute_unified_run_with_env(
         0
     };
     let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
-    let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
+    let mut resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
     // Fast direct path when neither TIA nor CAS caching is enabled.
@@ -751,6 +751,19 @@ pub async fn execute_unified_run_with_env(
     }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
+    // Runtime additions can request fixtures outside the source-level closure.
+    if env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
+        || env_addopts.is_some_and(|v| !v.is_empty())
+        || !effective_discovery.usefixtures.is_empty()
+        || !effective_discovery.active_plugins.is_empty()
+        || effective_discovery.doctest_modules
+        || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
+    {
+        base_graph_cfg.project.implicit_fixture_requests = true;
+    }
+    if !effective_discovery.usefixtures.is_empty() {
+        base_graph_cfg.conftest_policy = pyrn_core::ConftestPolicy::StrictAllImports;
+    }
     if let Some(dsm) = env_map
         .get("DJANGO_SETTINGS_MODULE")
         .filter(|s| !s.is_empty())
@@ -761,6 +774,7 @@ pub async fn execute_unified_run_with_env(
     // Resolve TIA diff specs and base-commit Django signals BEFORE building the dependency graph
     // so deleting or editing away the last Django marker or import in the candidate tree cannot
     // disable Django classification or deletion recovery under `unknown_path_policy = "mapped_only"`.
+    let mut deletion_base = None;
     let precomputed_tia_diff: Option<std::result::Result<Vec<ChangedFileSpec>, String>> = if opts
         .tia
     {
@@ -811,8 +825,9 @@ pub async fn execute_unified_run_with_env(
             Some(Ok(specs))
         } else {
             let base = opts.base_ref.as_deref().unwrap_or("HEAD");
-            match git_changed_specs_with_base_signals(&project_root, base, &pyrn_cfg) {
-                Ok(diff) => {
+            match git_changed_specs_with_deletion_base(&project_root, base, &pyrn_cfg, &tree) {
+                Ok((diff, base)) => {
+                    deletion_base = base;
                     if diff.base_indicated_django {
                         base_graph_cfg.trusted_is_django_project = true;
                     }
@@ -918,7 +933,11 @@ pub async fn execute_unified_run_with_env(
         let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) = match precomputed_tia_diff
         {
             Some(Ok(specs)) => {
-                let impact = graph.compute_impact_with_symbols(&specs, run_cfg.tier);
+                let impact = graph.compute_impact_with_base(
+                    &specs,
+                    run_cfg.tier,
+                    deletion_base.as_ref().map(|b| b as &dyn TreeSource),
+                );
                 (specs, impact)
             }
             Some(Err(reason)) => {
@@ -1007,6 +1026,33 @@ pub async fn execute_unified_run_with_env(
         }
         files.retain(|file| file_selected(file));
         fixture_lifecycles.include_siblings(&mut files);
+        // Feed the same selectors to collection, cache lookup, fallback runs
+        // and trace merging. A partial file cannot replace sibling traces.
+        for (file, impacted) in &imp.selected_nodeids_by_file {
+            if !files.contains(file) || fixture_lifecycles.root(file).is_some() {
+                continue;
+            }
+            let mut selectors = impacted.clone();
+            for previous in [
+                resolved_targets.explicit_nodeids_by_file.get(file),
+                run_cfg
+                    .explicit_nodeids_by_file
+                    .as_ref()
+                    .and_then(|map| map.get(file)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                selectors = intersect_nodeid_selectors(previous, &selectors);
+            }
+            if selectors.is_empty() {
+                files.remove(file);
+            } else {
+                resolved_targets
+                    .explicit_nodeids_by_file
+                    .insert(file.clone(), selectors);
+            }
+        }
         (Some(imp), files)
     } else {
         discovered_paths.retain(|file| file_selected(file));

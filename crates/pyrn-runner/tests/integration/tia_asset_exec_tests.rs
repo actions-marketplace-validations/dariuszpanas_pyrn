@@ -44,6 +44,78 @@ fn git_ok(repo: &Path, args: &[&str]) {
 }
 
 #[tokio::test]
+async fn removed_consumers_skip_only_a_proven_git_deletion_in_verify() {
+    let Some(python) = test_python() else { return };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::write(root.join("retired.py"), "def value(): return 1\n").unwrap();
+    fs::write(
+        root.join("test_old.py"),
+        "from retired import value\ndef test_old(): assert value() == 1\n",
+    )
+    .unwrap();
+    fs::write(root.join("test_keep.py"), "def test_keep(): pass\n").unwrap();
+    git_ok(root, &["init", "-q"]);
+    git_ok(root, &["config", "user.email", "ci@example.com"]);
+    git_ok(root, &["config", "user.name", "CI"]);
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "base"]);
+    fs::remove_file(root.join("retired.py")).unwrap();
+    fs::remove_file(root.join("test_old.py")).unwrap();
+    let mut options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: root.to_owned(),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.path().to_owned()),
+            ..RunConfig::default()
+        },
+        tia: true,
+        base_ref: Some("HEAD".to_owned()),
+        ..UnifiedRunOptions::default()
+    };
+    let mut env = std::collections::BTreeMap::from([
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+        ("PYTEST_PLUGINS".to_owned(), String::new()),
+        ("PYTEST_ADDOPTS".to_owned(), String::new()),
+    ]);
+    let isolated = pyrn_runner::execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap();
+    let impact = isolated.impact.unwrap();
+    assert_eq!(
+        impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "{impact:?}"
+    );
+    assert_eq!(impact.impacted_test_files, 0);
+    assert_eq!(isolated.report.total_collected, 0);
+    assert!(isolated.report.worker_stats.is_empty());
+
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), String::new());
+    let unverified = pyrn_runner::execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(
+        unverified.impact.unwrap().effective_tier,
+        ConfidenceTier::FullVerified
+    );
+    assert_eq!(unverified.report.passed, 1);
+
+    options.base_ref = None;
+    options.changed_files = vec!["retired.py".into(), "test_old.py".into()];
+    let explicit = execute_unified_run(&options).await.unwrap();
+    assert_eq!(
+        explicit.impact.unwrap().effective_tier,
+        ConfidenceTier::FullVerified
+    );
+    assert_eq!(explicit.report.passed, 1, "{:?}", explicit.report);
+}
+
+#[tokio::test]
 async fn tia_asset_edit_and_delete_reruns_subprocess_and_parse_fallback_tests_e2e() {
     let Some(python) = test_python() else {
         return;

@@ -41,6 +41,116 @@ fn find_test_python() -> Option<String> {
 }
 
 #[test]
+fn cli_module_path_helper_keeps_external_plugin_reads() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("repo");
+    fs::create_dir_all(root.join("resources")).unwrap();
+    fs::write(
+        root.join("test_assets.py"),
+        "from pathlib import Path\ndef assets(): return Path('resources')\ndef test_title():\n    assert (assets() / 'title.txt').read_text()\n",
+    )
+    .unwrap();
+    fs::write(root.join("resources/title.txt"), "Title").unwrap();
+    fs::write(root.join("resources/extra.txt"), "updated").unwrap();
+    fs::write(
+        work.path().join("asset_plugin.py"),
+        "def pytest_runtest_setup(item):\n    assert (item.module.assets() / 'extra.txt').read_text() == 'original', 'unexpected plugin input'\n",
+    )
+    .unwrap();
+    let command = |disable_autoload: bool, plugin: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrn"));
+        cmd.current_dir(&root)
+            .env("PYTHONPATH", work.path())
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_DISABLE_PLUGIN_AUTOLOAD");
+        if disable_autoload {
+            cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
+        }
+        if plugin {
+            cmd.env("PYTEST_PLUGINS", "asset_plugin");
+        }
+        cmd
+    };
+    for (disabled, plugin, expected) in [(true, false, 0), (true, true, 1), (false, false, 1)] {
+        let result = command(disabled, plugin)
+            .args(["plan", "--json", "--changed", "resources/extra.txt"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(plan["selected_nodeids_count"], expected, "{plan}");
+    }
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let result = command(true, true)
+        .args([
+            "--plain",
+            "run",
+            "--python",
+            &python,
+            "--changed",
+            "resources/extra.txt",
+            "-w",
+            "1",
+            "--cache-dir",
+        ])
+        .arg(work.path().join("cache"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("unexpected plugin input") || stderr.contains("unexpected plugin input"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn cli_plan_exposes_only_proven_fixture_consumers_when_plugins_are_disabled() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::write(root.join("provider.py"), "VALUE = 1\n").unwrap();
+    fs::write(root.join("conftest.py"),
+        "import pytest\n@pytest.fixture\ndef client():\n    from provider import VALUE\n    return VALUE\n").unwrap();
+    fs::write(
+        root.join("test_mixed.py"),
+        "def test_client(client):\n    assert client\n\ndef test_other():\n    assert True\n",
+    )
+    .unwrap();
+    let plan = |disabled: bool, json: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrn"));
+        cmd.current_dir(root)
+            .args(["--plain", "plan", "--changed", "provider.py"])
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_DISABLE_PLUGIN_AUTOLOAD");
+        if disabled {
+            cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
+        }
+        if json {
+            cmd.arg("--json");
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let json: serde_json::Value = serde_json::from_str(&plan(true, true)).unwrap();
+    assert_eq!(json["selected_nodeids_count"], 1);
+    assert_eq!(
+        json["impact"]["selected_nodeids_by_file"]["test_mixed.py"],
+        serde_json::json!(["test_mixed.py::test_client"])
+    );
+    let text = plan(true, false);
+    assert!(text.contains("test_mixed.py::test_client"), "{text}");
+    let broad: serde_json::Value = serde_json::from_str(&plan(false, true)).unwrap();
+    assert_eq!(broad["selected_nodeids_count"], 2);
+    assert!(broad["impact"].get("selected_nodeids_by_file").is_none());
+}
+
+#[test]
 fn cli_exits_with_code_2_on_nonexistent_target_and_malformed_nodeid() {
     let repo = tempfile::tempdir().expect("temp repo");
     fs::create_dir_all(repo.path().join("tests")).unwrap();
@@ -574,6 +684,70 @@ fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
                 let _: serde_json::Value = serde_json::from_str(line).expect("valid --ndjson line");
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_redirected_verbose_rows_obey_only_explicit_widths() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    let param = "a_long_parameter_".repeat(10);
+    fs::write(
+        repo.join("tests/test_rows.py"),
+        format!("import pytest\n@pytest.mark.parametrize('n', [1], ids=['{param}'])\ndef test_row(n):\n    assert n == 1\n"),
+    )
+    .unwrap();
+    let id = format!("tests/test_rows.py::test_row[{param}]");
+    for progress in ["log", "off"] {
+        for narrow in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrn"));
+            cmd.args([
+                "--plain",
+                "run",
+                "-v",
+                "--top-slow=0",
+                "--progress",
+                progress,
+                "-w",
+                "1",
+                "--python",
+                &python,
+                "--repo",
+            ])
+            .arg(&repo)
+            .arg("--cache-dir")
+            .arg(work.path().join(format!("cache-{progress}-{narrow}")))
+            .env("GITHUB_ACTIONS", "true")
+            .env_remove("TERMINAL_WIDTH")
+            .env_remove("COLUMNS");
+            if narrow {
+                cmd.env("TERMINAL_WIDTH", "0").env("COLUMNS", "64");
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stdout}\n{stderr}");
+            let rows = if progress == "log" { &stderr } else { &stdout };
+            let first = rows
+                .lines()
+                .find(|s| s.starts_with("tests/test_rows.py::"))
+                .unwrap_or_else(|| panic!("{stdout}\n{stderr}"));
+            if narrow {
+                assert_eq!(first.len(), 64, "{rows}");
+                assert!(rows.replace("\n  ", "").contains(&id), "{rows}");
+            } else {
+                assert!(first.starts_with(&format!("{id} PASSED (")), "{rows}");
+                assert!(
+                    first.ends_with(if progress == "log" { "ms) 100%" } else { "ms)" }),
+                    "{rows}"
+                );
+                assert_eq!(stdout.matches(&id).count() + stderr.matches(&id).count(), 1);
             }
         }
     }

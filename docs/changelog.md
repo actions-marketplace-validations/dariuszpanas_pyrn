@@ -7,6 +7,35 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+### Added
+
+- Set `[runner].xdist_worker_id = true` to give cold and daemon workers an xdist-style
+  `PYTEST_XDIST_WORKER` value before `conftest.py` loads. The default remains off (#478).
+
+### Changed
+
+- Rust callers that construct `PyrnConfig`, `WorkerSpawnSpec`, `ChangedFileSpec`
+  or `ImpactResult` directly need to supply the new fields. JSON plans include
+  `impact.selected_nodeids_by_file` only for partial file selections.
+
+### Fixed
+
+- With `xdist_worker_id` enabled, keep independent files eligible for parallel execution
+  when simple helpers in a package `conftest.py` compute worker names and indices.
+- Explain when PyRN groups files because they may share package setup or teardown.
+- Run independent files in parallel when a package conftest imports a simple class
+  with a local base or a supported SQLAlchemy declarative model (#479).
+- Keep each verbose test result on one line in CI and redirected output, including
+  long parameter IDs. Explicit width settings still wrap results (#485).
+- Track individual files when an isolated test module reuses a directory helper
+  only for fixed file reads. Unread siblings no longer invalidate those tests (#481).
+- Avoid a full run when a Git base or embedded snapshot shows that an isolated
+  Python module and all tests using it were deleted together (#483).
+- Select individual consumers of simple function-scoped fixture providers in strict
+  plans and runs. Preserve unaffected results and traces in the same file (#480).
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

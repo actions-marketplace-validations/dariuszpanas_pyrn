@@ -113,6 +113,52 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 | `smart_fixture_scoped` (default under `strict`) | Top-level imports (`conftest_top_import`) and `pytest_plugins` (`conftest_plugin`, including annotated assignments and sibling helpers) apply to all subtree tests. Fixture providers (proven `@pytest.fixture`, `@pytest_asyncio.fixture`, and `@pytest_trio.fixture` decorators, including module/member import aliases) are indexed across all parsed Python files and scoped per test file by walking ancestor `conftest.py` files plus transitive `pytest_plugins` and static/`conftest.py` re-export imports (honoring `@pytest.mark.usefixtures` and aliased `from pytest import mark; @mark.*`, renamed fixtures, submodule re-exports, dynamically traced `fixtures`/`markers`, and fixed-point transitive fixture expansion alongside DB-conditional `autouse=True` seeding). Non-literal `autouse=...` expressions, `*args`, and `**kwargs` in `@pytest.fixture(...)` fail closed (`autouse = true`). Local imports inside non-autouse fixtures apply only to tests requesting that fixture (`fixture_dep`). Local imports inside DB-conditional autouse fixtures (detected by a proven negative/absence `django_db`/`transactional_db` guard on `request` with a pure early `return` and zero preceding imports or side effects, or listed in `pure_autouse_guards`) and pure attribute-reset cache clearers (`try: import mod; mod._x = None except ...: pass`) do not fan out globally. |
 | `strict_all_imports` (forced under `transitive` and `full`) | Every import anywhere in `conftest.py`—including local imports inside fixtures—fans out to every test in its subtree. |
 
+### Selecting individual fixture consumers
+
+!!! note "New in 0.7.0"
+    [Strict selection](changelog.md#070-2026-12-14) can now run just the tests that
+    request a changed fixture provider, even when they share a file with other tests.
+    The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` for this optimization.
+    Keep your suite's usual plugins enabled if it relies on them. In that case,
+    PyRN can still narrow by file.
+
+For example, a fixture in `tests/conftest.py` can import a function that returns
+a scalar value.
+
+```python
+import pytest
+
+@pytest.fixture
+def limit():
+    from settings_values import default_limit
+    return default_limit()
+```
+
+If `settings_values.py` only defines `def default_limit(): return 10`, changing
+`10` to `20` can select `test_limit` alone in this file.
+
+```python
+def test_limit(limit):
+    assert limit == 10
+
+def test_plain():
+    assert True
+```
+
+Look for `impact.selected_nodeids_by_file` in `pyrn plan --base HEAD --json`.
+Only partially selected files appear in this map. PyRN follows fixture requests
+through other fixtures and includes autouse fixtures for every applicable test.
+The runner keeps the cache entries and traces of unaffected siblings. For
+more precise evidence, use `--trace-granularity symbol` on the baseline run.
+File-level traces and observed startup reads can keep the entire file selected.
+
+This applies to simple, function-scoped fixtures and plain tests. A top-level
+named import also requires evidence from both revisions that the provider has
+the same exports and only defines scalar constants or simple functions returning
+literals. Imports with startup effects, dynamic fixture requests, overrides,
+parametrization, shared lifetimes, explicit plugins and `addopts` can still
+select whole files.
+
 ### When a shared import selects most of the suite
 
 A package `conftest.py` may import an application that registers routes or CLI commands.
@@ -192,8 +238,30 @@ literal child with `read_text()` or `read_bytes()`. Listing the directory, passi
 helper to another function or building a filename dynamically keeps the directory
 dependency. Other reads of the same directory also keep their own dependencies.
 
-Module-level helpers may have callers in other files. To keep a shared helper precise,
-put the complete read inside it, for example `return (Path("docs") / "guide.md").read_text()`.
+!!! note "New in 0.7.0"
+    [Literal file reads](changelog.md#070-2026-12-14) can also share a module-level
+    helper in an isolated test file. The example below tracks two named files.
+    Editing another file in `resources/` leaves the plan and cache keys unchanged.
+
+```python
+from pathlib import Path
+
+def resources() -> Path:
+    return Path("resources")
+
+def test_title():
+    assert (resources() / "title.txt").read_text(encoding="utf-8")
+
+def test_icon():
+    assert (resources() / "icons" / "small.png").read_bytes()
+```
+
+This narrower rule requires plain tests without arguments and only fixed reads.
+The CLI also needs `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra plugins.
+External hooks can call the helper through `item.module`. PyRN keeps the directory
+dependency when plugins, imports of the test module, dynamic execution or other
+possible callers prevent it from proving isolation. For a helper shared across modules, put the
+complete read inside it, for example `return (Path("docs") / "guide.md").read_text()`.
 
 ## Dynamic tracing (PEP 669 + PEP 578 + `os.environ` proxy)
 
@@ -275,6 +343,18 @@ Modifying, adding, or deleting any of these paths unconditionally escalates `eff
 Exception for linter-only edits: when a modification to `pyproject.toml` touches only pure linter/formatter `[tool.*]` tables (`ruff`, `black`, `isort`, `mypy`, `pyright`, `flake8`, `pylint`, `bandit`, `typos`, `codespell`, `pre-commit`, `pydocstyle`, `yapf`, `interrogate`) or an edit to an inactive `setup.cfg` touches only exact-case linter sections (comparing all other lines verbatim), `pyrn` classifies the diff as `ChangedSymbols::NonGlobalAssetOnly`—suppressing global `full_verified` fallback while still selecting any tests with explicit static or dynamic asset edges reading that config file.
 
 ### Unknown-path policy and deletions
+
+!!! note "New in 0.7.0"
+    [Strict impact analysis](changelog.md#070-2026-12-14) can skip a deleted Python
+    module when all its consumers were removed in the same change. With
+    `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
+    import graph and the remaining files. This requires an isolated deletion of
+    regular Python files, including their tests, with no unaccounted collection
+    effects. The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra
+    plugins, since external hooks can import removed helpers. Mixed edits,
+    dynamic lookups or incomplete history retain the conservative fallback.
+    Listing removed paths with `--changed` alone gives
+    PyRN no evidence about their former consumers.
 
 If a semantically changed file reaches zero tests through dependency edges, directory watchers, or migration rules:
 

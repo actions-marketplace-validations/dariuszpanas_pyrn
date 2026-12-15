@@ -26,7 +26,9 @@ use crate::tree::{
     normalize_rel_path,
 };
 
+mod fixture_scope;
 mod passive_provider;
+mod removed_consumers;
 
 /// Safety classification for content-addressed caching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,6 +917,10 @@ pub struct ChangedFileSpec {
     /// symlinked, or mode-changed). Defaults to `false` (fail-closed).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_content_only_regular_edit: bool,
+    /// In-memory comparison of two passive providers with the same exports.
+    /// Unknown bases and serialized change lists keep eager imports shared.
+    #[serde(skip)]
+    pub same_fixture_exports: bool,
 }
 
 impl ChangedFileSpec {
@@ -924,6 +930,7 @@ impl ChangedFileSpec {
             path: normalize_rel_path(&path.into()),
             symbols: ChangedSymbols::All,
             is_content_only_regular_edit: false,
+            same_fixture_exports: false,
         }
     }
 
@@ -933,6 +940,7 @@ impl ChangedFileSpec {
             path: normalize_rel_path(&path.into()),
             symbols,
             is_content_only_regular_edit: false,
+            same_fixture_exports: false,
         }
     }
 
@@ -942,6 +950,7 @@ impl ChangedFileSpec {
             path: normalize_rel_path(&path.into()),
             symbols: ChangedSymbols::Deleted,
             is_content_only_regular_edit: false,
+            same_fixture_exports: false,
         }
     }
 
@@ -1384,6 +1393,121 @@ fn retain_unexposed_type_registries(
     }
 }
 
+/// A directory returned by a module-level helper can escape through an import
+/// even when every local call is a literal read. Only narrow isolated tests.
+fn narrow_module_path_reads(
+    files: &mut BTreeMap<String, ParsedPyFile>,
+    paths: &[String],
+    project: &PyrnConfig,
+    dynamic: Option<&DynamicTraceIndex>,
+) {
+    let mut candidates = BTreeMap::new();
+    for (path, file) in files.iter_mut() {
+        if let Some(reads) = file.module_path_reads.take() {
+            candidates.insert(path.clone(), reads);
+        }
+    }
+    if candidates.is_empty()
+        // External pytest hooks can call helpers through item.module without
+        // importing the collected module or leaving an in-tree reference.
+        || project.implicit_fixture_requests
+        || !project.package_dir_aliases.is_empty()
+        || paths.iter().any(|p| {
+            p.ends_with(".pyw")
+                || (p.ends_with(".py") && !files.contains_key(p))
+                || p.split('/').any(|part| {
+                    part.split('.')
+                        .next()
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case("pathlib"))
+                })
+        })
+    {
+        return;
+    }
+    // Check unresolved and filtered imports too, including fixture-local imports
+    // that may have no ordinary graph edge. A bare sibling import is sufficient.
+    let mut exposed = HashSet::new();
+    for file in files.values() {
+        if file.parse_fallback
+            || file.uses_unresolvable_dynamic_import
+            || file.uses_dynamic_file_exec
+            || file.uses_unresolved_namespace
+            || !file.pkgutil_package_refs.is_empty()
+            // Plugins, hooks and request objects can reach a collected module without an import.
+            || !file.pytest_plugins.is_empty()
+            || !file.hook_symbols.is_empty()
+            || file.fixtures.iter().any(|fixture| fixture.params.iter().any(|p| p == "request"))
+        {
+            return;
+        }
+        let mut expose = |name: &str| {
+            exposed.extend(name.split(['.', ':']).map(str::to_ascii_lowercase));
+        };
+        for import in file.imports.iter().chain(&file.type_checking_imports) {
+            if import.is_wildcard {
+                return;
+            }
+            for name in import.module.iter().chain(&import.names) {
+                expose(name);
+            }
+        }
+        for name in file
+            .string_module_refs
+            .iter()
+            .chain(file.explicit_module_refs.iter().map(|(name, _)| name))
+        {
+            expose(name);
+        }
+    }
+    if let Some(index) = dynamic {
+        for (test, deps) in &index.by_test_file {
+            for path in &deps.executed_py_files {
+                if path != test {
+                    candidates.remove(path);
+                }
+            }
+        }
+    }
+    for (path, reads) in candidates {
+        let Some(stem) = path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".py"))
+        else {
+            continue;
+        };
+        // A reference to a parent package can expose the collected child module.
+        if !crate::parser::is_valid_py_ident(stem)
+            || matches!(stem, "__init__" | "conftest")
+            || exposed.contains(&stem.to_ascii_lowercase())
+            || parent_dir(&path)
+                .split('/')
+                .any(|part| exposed.contains(&part.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        let file = files.get_mut(&path).expect("parsed helper owner");
+        let mut assets = std::mem::take(&mut file.asset_path_refs)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assets.remove(&reads.directory);
+        let prefix = format!("{}/", reads.directory);
+        let mut owners = BTreeMap::new();
+        for leaf in &reads.leaves {
+            // Replace the suffix-only literal from the / expression as well.
+            if let Some(suffix) = leaf.strip_prefix(&prefix) {
+                assets.remove(suffix);
+                if let Some(owner) = file.asset_body_owners.remove(suffix) {
+                    owners.insert(leaf.clone(), owner);
+                }
+            }
+        }
+        assets.extend(reads.leaves);
+        file.asset_body_owners.extend(owners);
+        file.asset_path_refs = assets.into_iter().collect();
+    }
+}
+
 fn trace_verified_dataclass_fields(
     file: &ParsedPyFile,
     scope: &str,
@@ -1594,8 +1718,8 @@ pub struct DependencyGraph {
     pub test_safety: Vec<CacheSafety>,
     test_deferred_fixture_teardown: Vec<bool>,
     pub(crate) test_boot_absent_assets: BTreeMap<String, Vec<String>>,
-    /// Strict cache only. File -> leaf asset -> indices of verified non-readers.
-    pub(crate) case_asset_exclusions: BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>,
+    /// File -> isolated fixture provider or leaf asset -> indices of proven non-consumers.
+    pub(crate) case_leaf_exclusions: BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>,
     passive_providers: BTreeMap<String, passive_provider::Proof>,
     pub(crate) test_reads_interpreter_prefix: Vec<bool>,
     /// Initializers observed only entering module code in each verified test file.
@@ -1828,6 +1952,9 @@ pub struct ImpactResult {
     pub tainted_test_nodes: usize,
     pub reduction_pct: f64,
     pub impacted: Vec<ImpactedTestFile>,
+    /// Base nodeids for partial files. An absent entry selects the entire file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selected_nodeids_by_file: BTreeMap<String, Vec<String>>,
     pub eval_ms: f64,
 }
 
@@ -2088,6 +2215,21 @@ impl DependencyGraph {
             }
         }
 
+        // An ini-level usefixtures applies without a test parameter. Keep
+        // fixture-local imports shared until these requests can be resolved.
+        if let Some(path) = config.project.pytest_config_source.as_deref() {
+            if let Some(raw) = tree.get(path) {
+                let options = String::from_utf8_lossy(raw).to_ascii_lowercase();
+                if options.contains("usefixtures") {
+                    config.conftest_policy = ConftestPolicy::StrictAllImports;
+                }
+                config.project.implicit_fixture_requests |= options.contains("addopts");
+            } else {
+                config.project.implicit_fixture_requests = true;
+            }
+        }
+        narrow_module_path_reads(&mut py_files, all_paths, &config.project, dynamic);
+
         // 2. Discover Python source roots (`src/` layout via pyproject.toml + auto-detect)
         let source_roots = detect_source_roots(&config.project, &py_files);
 
@@ -2209,6 +2351,7 @@ impl DependencyGraph {
                     .extend(parsed.symbols.keys().cloned());
                 parsed.has_pure_static_collection_surface = false;
                 parsed.has_pure_static_import_surface = false;
+                parsed.fixture_surface = None;
                 for imp in &mut parsed.imports {
                     imp.in_fixture_scope_filtered = false;
                 }
@@ -5057,7 +5200,7 @@ impl DependencyGraph {
             test_safety,
             test_deferred_fixture_teardown: per_test_deferred_non_fn_teardown.clone(),
             test_boot_absent_assets,
-            case_asset_exclusions: BTreeMap::new(),
+            case_leaf_exclusions: BTreeMap::new(),
             passive_providers: BTreeMap::new(),
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
@@ -5599,6 +5742,7 @@ impl DependencyGraph {
                 &test_has_untraced_non_fn_fixture,
             );
         }
+        graph.index_fixture_inputs(dynamic, &per_test_active_fixtures);
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         graph
@@ -5733,7 +5877,7 @@ impl DependencyGraph {
                 }
             }
             if !candidates.is_empty() {
-                self.case_asset_exclusions.insert(file.clone(), candidates);
+                self.case_leaf_exclusions.insert(file.clone(), candidates);
             }
         }
     }
@@ -7990,6 +8134,19 @@ impl DependencyGraph {
         changed_specs: &[ChangedFileSpec],
         requested_tier: ConfidenceTier,
     ) -> ImpactResult {
+        self.compute_impact_with_base(changed_specs, requested_tier, None)
+    }
+
+    /// A complete base snapshot can establish that an isolated group of static
+    /// imports disappeared together with all tests consuming it. A changed path
+    /// list alone never establishes the former consumers.
+    #[must_use]
+    pub fn compute_impact_with_base(
+        &self,
+        changed_specs: &[ChangedFileSpec],
+        requested_tier: ConfidenceTier,
+        base: Option<&dyn TreeSource>,
+    ) -> ImpactResult {
         let start = Instant::now();
         let use_symbol_tia =
             requested_tier == ConfidenceTier::StrictImpacted && self.config.symbol_level_tia;
@@ -8060,6 +8217,8 @@ impl DependencyGraph {
             &self.dynamic_mask_analysis
         };
         let mut triggered_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let removed_consumers =
+            base.and_then(|tree| self.removed_consumers(tree, changed_specs, requested_tier));
         let mut effective_helm_roots = self.helm_chart_roots.clone();
         if self.config.trusted_helm_chart_roots.is_none() {
             for (changed, changed_syms, _) in &semantic_specs {
@@ -8198,8 +8357,9 @@ impl DependencyGraph {
                 let is_deleted_py = changed.ends_with(".py") || changed.ends_with(".pyi");
 
                 let referencers = self.find_deleted_file_referencers(changed);
+                let surviving_lookup = !referencers.is_empty();
                 let mut del_matched_any = false;
-                if !referencers.is_empty() {
+                if surviving_lookup {
                     let mut seen_del: BTreeSet<String> = BTreeSet::new();
                     let mut q_del: VecDeque<String> = VecDeque::new();
                     for r in referencers {
@@ -8262,14 +8422,22 @@ impl DependencyGraph {
                         None,
                     );
                 }
-                if !del_matched_any {
+                // The base graph cannot see candidate-only lookups, including
+                // directory watchers and previously recorded dynamic reads.
+                if removed_consumers.is_some() && (surviving_lookup || del_matched_any) {
+                    effective_tier = ConfidenceTier::FullVerified;
+                    full_fallback_reasons.push(format!(
+                        "surviving consumer in mixed source and test deletion: {changed}"
+                    ));
+                } else if !del_matched_any {
                     let has_dyn_tests = is_deleted_py && dyn_mask_info.has_any(del_py_mask);
                     // Exempt unreferenced deleted TEST files (when all remaining Python files
                     // parsed cleanly and no unexempted test-reachable dynamic importers exist),
                     // unreferenced ignored files, and known unreferenced safe non-code/Helm files.
-                    let is_safe_deleted = (is_deleted_test_file
-                        && self.timings.py_parse_fallbacks == 0
-                        && !has_dyn_tests)
+                    let is_safe_deleted = removed_consumers == Some(true)
+                        || (is_deleted_test_file
+                            && self.timings.py_parse_fallbacks == 0
+                            && !has_dyn_tests)
                         || self.config.project.is_ignored(changed)
                         || is_known_unreferenced_safe_file(changed, &effective_helm_roots);
                     if !is_safe_deleted
@@ -8922,12 +9090,53 @@ impl DependencyGraph {
         let mut impacted_test_nodes = 0usize;
         let mut tainted_test_nodes = 0usize;
 
+        let can_filter_fixtures = effective_tier == ConfidenceTier::StrictImpacted
+            && use_symbol_tia
+            && !semantic_changed.is_empty()
+            && comment_or_format_only.is_empty()
+            && !self.case_leaf_exclusions.is_empty()
+            && changed_specs
+                .iter()
+                .all(|spec| self.fixture_edit_is_isolated(spec));
+        let mut selected_nodeids_by_file = BTreeMap::new();
         for (tf, reasons) in impacted_map {
-            let idxs = self
+            let mut idxs = self
                 .tests_by_file
                 .get(&tf)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let selected;
+            // Every changed input must be isolated for the same case. A
+            // concurrent guard, hook, unknown or shared edit keeps the file.
+            if can_filter_fixtures
+                && let Some(providers) = self.case_leaf_exclusions.get(&tf)
+                && semantic_changed
+                    .iter()
+                    .all(|p| self.py_files.contains_key(p) && providers.contains_key(p))
+            {
+                selected = idxs
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        semantic_changed
+                            .iter()
+                            .any(|path| !providers[path].contains(idx))
+                    })
+                    .collect::<Vec<_>>();
+                if selected.is_empty() {
+                    continue;
+                }
+                if selected.len() < idxs.len() {
+                    selected_nodeids_by_file.insert(
+                        tf.clone(),
+                        selected
+                            .iter()
+                            .map(|&idx| self.tests[idx].nodeid.clone())
+                            .collect(),
+                    );
+                    idxs = &selected;
+                }
+            }
             let has_tainted = idxs.iter().any(|&i| self.test_safety[i].is_tainted());
             tainted_test_nodes += idxs
                 .iter()
@@ -8991,6 +9200,7 @@ impl DependencyGraph {
             tainted_test_nodes,
             reduction_pct,
             impacted,
+            selected_nodeids_by_file,
             eval_ms: start.elapsed().as_secs_f64() * 1000.0,
         }
     }
