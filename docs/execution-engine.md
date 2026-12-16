@@ -105,6 +105,14 @@ identity excludes entries produced before the session completion contract.
 Options such as `--no-logfire` can leave the plugin's `pytest_sessionfinish`
 hook installed. PyRN still finalizes those sessions and skips result reuse.
 
+The `cache_session_blocked` diagnostic explains when a session needs executed
+results or the plugin set changes during a run. Restoring the plugin set
+does not make earlier results safe to reuse. On a cold `--cache` run without
+hits, PyRN can stop tracing later units once it knows the session cannot
+save results. Tests and completion hooks still run. Pass `--trace` or
+`--trace-out` for a complete trace even in a blocked session. Impact
+analysis also keeps tracing.
+
 Between daemon requests PyRN checks for imports under temporary environment
 changes and mutations of retained conftest objects. A worker with a detected
 change is replaced before the next request. Checks include private conftest
@@ -113,11 +121,32 @@ closure variables of local functions.
 
 Compiled regular expressions, fixed time zones, `Decimal`, `UUID` and enum
 constants can stay warm. PyRN checks imported enum class attributes and
-the logger registry, including child loggers, while ignoring routine log-level
-cache updates. It also checks the Python fields of Starlette and FastAPI
-test clients and SQLAlchemy engines. For example, an idle SQLite engine can
-stay warm. A change to client headers or a pool holding a live SQLite connection
-causes the worker to restart before the next request.
+the logger registry, including child loggers and standard `NullHandler`
+instances, while ignoring routine log-level cache updates.
+
+A Starlette or FastAPI test client already initialized in `conftest.py` can
+stay warm after a stateless request. If the only changes are the standard
+cookie jar and policy's integer timestamps, PyRN restores their original
+values. Changed cookies, headers or lazily initialized middleware cause a
+restart. An idle SQLAlchemy engine or a previously initialized `NullPool`
+can stay warm when its state matches. A pool holding live SQLite connections
+or a pool replaced by `engine.dispose()` requires a fresh worker.
+
+If every worker retires after a plain run, the daemon gives a queued request
+50 ms to claim the empty pool before it starts an idle refill. A repeat of
+the same targets can start fresh workers without recording imports for
+future reuse. Those workers finish session teardown before returning the
+result, including teardown errors and warnings. No test or HTTP call is
+replayed to prepare a replacement. A later idle run can use the refilled pool.
+Trace, result cache and coverage runs retain their usual startup checks.
+
+The run report's `wall_ms` includes the time the client spends preparing the
+daemon request and waiting for the response. The `daemon_queue_ms` field
+shows how much of that time the request spent waiting for exclusive access
+to the pool. This can include a previous run's worker reset or refill. A
+request that needs to start workers after it acquires the pool reports that
+time in `pool_ready_ms`. Runs that never request a daemon pool omit
+`daemon_queue_ms`.
 
 Inspection stops at an unsupported object or when a conftest exceeds its
 budget of 4,096 visits, 16 levels or 64 KiB of mutable buffers. In those cases
@@ -153,6 +182,14 @@ install a fixture, so unknown bases can also cause grouping.
 
 ### Django startup and package scope
 
+When a package's fixture lifetime is uncertain, PyRN starts one real worker
+first. Its loaded conftests determine whether the remaining files can run in
+parallel. Peers using the same bytecode directory reuse that pool's initial
+checkout scan. Each new run rechecks the checkout. While inspecting installed
+plugins, PyRN can reuse syntax and file lookups across cyclic imports within
+one plugin. Each plugin keeps its own record of sources and missing files so
+that changing a shared helper invalidates every affected plugin.
+
 PyRN can schedule independent test files on separate workers with this
 `conftest.py` in the project root or in a Python package. No PyRN setting is needed.
 
@@ -180,6 +217,15 @@ worker's startup path. Explicit worker groups, package setup hooks and
 parametrization that can promote a fixture to package scope still take priority.
 Static impact and cache checks keep their conservative dependencies.
 
+An empty `tests/__init__.py` makes `tests` a possible fixture owner. Tests
+can still run and cache independently with an ordinary function-scoped
+fixture. If a conftest import can register a package fixture and discovery
+cannot verify its behavior, a cold run waits for the first worker's startup
+check before starting additional workers. The cache decides which tests to
+run earlier. It can reuse a complete package when all selected members have
+matching passes. One uncacheable member makes the whole uncertain group
+run, even if the worker later finds that the files can run in parallel.
+
 A literal `pytest_plugins` entry for the installed `pytest_django.plugin` uses the
 same fixture dependencies as the plugin loaded with `-p`.
 
@@ -203,6 +249,13 @@ replays completed tests to regroup them.
     coverage. [Issue #257](https://github.com/dariuszpanas/pyrn/issues/257)
 
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
+
+For a cold run with up to two short, similarly sized files per worker, one
+worker can finish several files before the others finish starting. After
+its second file, PyRN may briefly let a peer claim its next file. A worker
+can still take queued work when a peer is slow or fails. This preference
+only applies to independent whole files in one lane with compatible
+conftests. Package groups, partial files and priority work bypass it.
 
 When a test module registers a fixture during collection, discovery follows imports
 such as `from pytest import register_fixture as attach` and simple assignments such
@@ -395,6 +448,12 @@ Each worker owns a `WorkerSandbox` with RAII cleanup on worker drop:
 
 ## Warm daemon lifecycle and invalidation
 
+With automatic sizing, PyRN caps the initial pool at the number of Python
+test files in its checkout inventory when that count is available. An
+explicit worker count keeps its normal resource limits. A request for one
+file keeps the pool's size and can reuse the same package conftest as a
+full run. A target outside the package still gets its own startup context.
+
 `pyrn daemon start` writes its RPC endpoint and 128-bit `auth_token` atomically (mode `0600` on POSIX) to `<cache_dir>/<role>/<project_fp>/<runtime_fp[:16]>/daemon.json` (refusing duplicate starts on the same `(role, repo, python)`, auto-cleaning stale `daemon.json` files, rejecting symlinked or non-loopback `daemon.json` files on client connect, serving non-blocking `pyrn daemon status` via a snapshot lock, and isolating malformed TCP frames and per-request errors via `DaemonResponse::Error` so transient errors never crash the daemon):
 
 - **Stable `runtime_fp`, root-scoped seeding, and multi-`conftest` warm pool preservation**: `pyrn.runtime.v1` hashes `(OS, ARCH, canonical python_exe)` only—so code, config, and migration edits do not break daemon discovery for `pyrn run --daemon` or `pyrn daemon stop`. Workers boot anchored at the repository root (`find_daemon_root_seed_anchor`) rather than unconditionally preloading `tests/conftest.py` or latching the first run's target directory. On pytest 9.2+, pure-fixture subdirectory `conftest.py` files (without `pytest_*` hooks, `pytest_plugins`, or module-level imperative side effects) coexist across sibling directory trees on warm workers with zero pool recycling; hook-bearing or top-level-stateful subdirectory `conftest.py` directories are tracked per worker rather than globally, keeping compatible workers warm across runs and recycling only incompatible workers when needed.
@@ -499,7 +558,7 @@ With `--json`, `coverage_term_report` contains the original coverage.py text.
 
 - **Hard watchdogs & fast `-x`/`--maxfail` cancellation**: Workers emit `WorkerEvent::TestStart` before every test. The Rust supervisor enforces `--test-timeout` (default `60` s, clamped `>= 1` s) while a test is active, and `2 * test_timeout` seconds during unit collection (no hardcoded 45 s floor). Once `-x` or `--maxfail` is tripped, in-flight sibling workers are canceled immediately.
 - **Process-tree termination, batch bisection & requeue**: On timeout, segfault, `os._exit(...)`, or unexpected EOF:
-  1. The supervisor stops the worker and waits for it to exit. Windows uses `taskkill /F /T /PID`. On Unix, each worker starts in a dedicated process group. In 0.6.0, the supervisor signals that group directly through `rustix`, including during interruption and failed pool startup. This reaches subprocesses that remain in the group. A subprocess that starts a separate session can outlive the worker.
+  1. The supervisor stops the worker and waits for it to exit. On Windows the supervisor closes the worker’s job object to terminate its processes. If job assignment failed, it falls back to `taskkill /F /T /PID`. On Unix, each worker starts in a dedicated process group. In 0.6.0, the supervisor signals that group directly through `rustix`, including during interruption and failed pool startup. This reaches subprocesses that remain in the group. A subprocess that starts a separate session can outlive the worker.
   2. If the crash or timeout occurred during a multi-file batch before `unit_collected`, the supervisor bisects and requeues remaining files so sibling tests still execute while attributing the crashing file in `collection_errors`; otherwise, only the active test is recorded as `timed_out` or `crashed` (with the last 2 KiB of captured `stderr`).
   3. All remaining unexecuted `collected_nodeids` from that unit are pushed to the front of the queue as a `recover-NNNN` unit with `explicit_nodeids`.
   4. The slot respawns a clean worker (using a fresh `.coverage.<worker_id>.g<restarts>` shard when coverage is active) up to `MAX_RESTARTS_PER_SLOT = 16`, guaranteeing termination instead of infinite crash loops.

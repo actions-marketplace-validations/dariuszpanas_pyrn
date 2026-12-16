@@ -3802,6 +3802,131 @@ fn external_import_run(tmp: &Path) -> Option<(UnifiedRunOptions, BTreeMap<String
 }
 
 #[tokio::test]
+async fn native_pickle_options_cannot_hide_metadata_callbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((mut opts, env)) = external_import_run(tmp.path()) else {
+        return;
+    };
+    opts.run.trace_granularity = "symbol".into();
+    let repo = &opts.run.project_root;
+    write_text(&repo.join(".gitignore"), "flag\n");
+    write_text(
+        &tmp.path().join("packages/codec_helper.py"),
+        r#"import _pickle
+import os
+import pickle
+from functools import partial
+
+def token():
+    return pickle.dumps(42, 2)
+
+def by_native_option(option):
+    probe = os.stat
+    try:
+        pickle.dumps(42, 2, fix_imports=option)
+    except FileNotFoundError:
+        return False
+    except TypeError:
+        # stat returned a stat_result rather than bool.
+        return True
+    raise AssertionError(probe)
+
+def resolve():
+    return os.stat
+
+def replaced():
+    import os, stat
+    original = _pickle.dumps
+    try:
+        _pickle.dumps = max
+        _pickle.dumps("flag", "flag", key=resolve())
+    except FileNotFoundError:
+        return False
+    finally:
+        _pickle.dumps = original
+    return True
+
+class Value(int):
+    def __reduce__(self):
+        os.stat("flag")
+        return int, (42,)
+
+class Protocol:
+    def __index__(self):
+        os.stat("flag")
+        return 2
+
+class FixImports:
+    def __bool__(self):
+        os.stat("flag")
+        return True
+
+def by_value():
+    try:
+        pickle.dumps(Value(42), 2)
+    except FileNotFoundError:
+        return False
+    return True
+
+def by_protocol():
+    try:
+        pickle.dumps(42, Protocol())
+    except FileNotFoundError:
+        return False
+    return True
+
+def by_option():
+    try:
+        pickle.dumps(42, 2, fix_imports=FixImports())
+    except FileNotFoundError:
+        return False
+    return True
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_codec.py"),
+        r#"import codec_helper as codec
+
+def test_token(): assert codec.token()
+def test_native():
+        import os
+        from functools import partial
+        class NativeOption:
+            __bool__ = staticmethod(partial(os.stat, "flag"))
+        assert not codec.by_native_option(NativeOption())
+def test_unrelated(): assert True
+def test_replacement(): assert not codec.replaced()
+def test_reducer(): assert not codec.by_value()
+def test_protocol(): assert not codec.by_protocol()
+def test_option(): assert not codec.by_option()
+"#,
+    );
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(cold.report.passed, 7, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    for changed in [false, true] {
+        if changed {
+            write_text(&repo.join("flag"), "present");
+        }
+        let run = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .unwrap();
+        assert_eq!(run.report.tests_cached, 2, "{:?}", run.report.results);
+        assert_eq!(run.report.results.len(), 7);
+        for row in &run.report.results {
+            let expected = match row.nodeid.rsplit("::").next().unwrap() {
+                "test_token" | "test_unrelated" => TestOutcome::Cached,
+                _ if changed => TestOutcome::Failed,
+                _ => TestOutcome::Passed,
+            };
+            assert_eq!(row.outcome, expected, "{row:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn cache_inputs_external_module_body_tracks_env_files_and_retained_handles() {
     let tmp = tempfile::tempdir().unwrap();
     let Some((opts, env)) = external_import_run(tmp.path()) else {

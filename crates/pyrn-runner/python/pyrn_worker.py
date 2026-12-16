@@ -442,17 +442,20 @@ def main() -> int:
     finalize_cov_on_shutdown = False
     if cov_data_file:
         try:
-            cov_ctrl = _options._create_coverage_controller(
-                cov_data_file,
-                cov_source=boot_cov_source,
-                cov_include=boot_cov_include,
-                cov_omit=boot_cov_omit,
-                cov_config=boot_cov_config,
-                cov_branch=boot_cov_branch,
-            )
-            if cov_ctrl is not None:
-                cov_ctrl.start()
-                cov_running = True
+            # Match coverage reporting and pytest-cov's lookup of config,
+            # source directories and relative omit patterns from the caller.
+            with contextlib.chdir(invocation_dir):
+                cov_ctrl = _options._create_coverage_controller(
+                    cov_data_file,
+                    cov_source=boot_cov_source,
+                    cov_include=boot_cov_include,
+                    cov_omit=boot_cov_omit,
+                    cov_config=boot_cov_config,
+                    cov_branch=boot_cov_branch,
+                )
+                if cov_ctrl is not None:
+                    cov_ctrl.start()
+                    cov_running = True
         except Exception as exc:
             sys.stderr.write(f"coverage initialization failed: {type(exc).__name__}: {exc}\n")
             sys.stderr.flush()
@@ -616,28 +619,26 @@ def main() -> int:
             finally:
                 cov_ctrl.start()
 
-    class _NoCoverPlugin(_NoCoverHook):
-        @pytest.fixture
-        def no_cover(self) -> None:
-            """Request the same call-phase exclusion as pytest.mark.no_cover."""
+    @pytest.fixture
+    def no_cover() -> None:
+        """Request the same call-phase exclusion as pytest.mark.no_cover."""
 
     testrun_uid: str | None = None
     uid_requested = False
     cache_used = False
 
-    class _XdistIdentity:
-        @pytest.fixture(scope="session")
-        def worker_id(self) -> str:
-            return os.environ.get("PYTEST_XDIST_WORKER", "master")
+    @pytest.fixture(scope="session", name="worker_id")
+    def worker_id_fixture() -> str:
+        return os.environ.get("PYTEST_XDIST_WORKER", "master")
 
-        @pytest.fixture(scope="session")
-        def testrun_uid(self) -> str:
-            nonlocal uid_requested
-            uid_requested = True
-            if not testrun_uid:  # Standalone worker using the legacy protocol.
-                import uuid
-                return uuid.uuid4().hex
-            return testrun_uid
+    @pytest.fixture(scope="session", name="testrun_uid")
+    def run_uid_fixture() -> str:
+        nonlocal uid_requested
+        uid_requested = True
+        if not testrun_uid:  # Standalone worker using the legacy protocol.
+            import uuid
+            return uuid.uuid4().hex
+        return testrun_uid
 
     def _configure_cache(config: Any) -> None:
         # Keep pytest's own Cache and cache fixture, but not LFPlugin/NFPlugin.
@@ -756,8 +757,7 @@ def main() -> int:
                     os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
                     restored_env_addopts = True
 
-    # Keep coverage/configuration paths project-relative, but give pytest,
-    # initial conftests and test modules the caller's working directory.
+    # Give pytest, initial conftests and test modules the caller's directory.
     os.chdir(invocation_dir)
     devnull_out = _DevNullStream()
     if capture_boot_trace:
@@ -779,13 +779,19 @@ def main() -> int:
                 py_config, extra_pytest_args, orig_env_addopts, configured_plugins
             )
             if restore_xdist:
-                py_config.pluginmanager.register(_XdistIdentity(), "pyrn-xdist-identity")
+                identities = types.ModuleType("_pyrn_xdist_identity")
+                identities.worker_id = worker_id_fixture
+                identities.testrun_uid = run_uid_fixture
+                py_config.pluginmanager.register(identities, "pyrn-xdist-identity")
                 if tracer is not None:
                     tracer.tainted_fixtures |= {"worker_id", "testrun_uid"}
             if tracer is not None and getattr(py_config, "cache", None) is not None:
                 tracer.tainted_fixtures |= {"cache"}
             if restore_no_cover:
-                worker_plugin.no_cover_plugin = _NoCoverPlugin()
+                cover_plugin = types.ModuleType("_pyrn_no_cover")
+                cover_plugin.no_cover = no_cover
+                cover_plugin.pytest_runtest_call = _NoCoverHook().pytest_runtest_call
+                worker_plugin.no_cover_plugin = cover_plugin
             elif any(
                 getattr(py_config.pluginmanager.getplugin(name), "__name__", None) == "pytest_cov.plugin"
                 for name in ("pytest_cov", "pytest_cov.plugin", "cov")
@@ -1032,7 +1038,7 @@ def main() -> int:
                     recycle_reason = "worker restart required: process environment changed"
                     break
                 if any(
-                    baseline is None or _state._conftest_state(plugin) != baseline
+                    not _state._matches_conftest_state(plugin, baseline)
                     for plugin, baseline in conftest_state.items()
                 ):
                     recycle_reason = "worker restart required: retained conftest state changed"
@@ -1332,6 +1338,11 @@ def main() -> int:
                             collect_args = current_paths
                             if invocation_dir != project_root:
                                 collect_args = [str(project_root / p) for p in current_paths]
+                            if any("[" in p for p in collect_args):
+                                # pytest reserves '[' for parametrized selectors.
+                                # Start at a literal ancestor. The ignore hook
+                                # above still restricts traversal to this unit.
+                                collect_args = [os.path.relpath(project_root, invocation_dir)]
                             collected = list(
                                 session.perform_collect(args=collect_args, genitems=True)
                             )
@@ -1957,7 +1968,7 @@ def main() -> int:
         finally:
             if cov_ctrl is not None and cov_running:
                 with contextlib.suppress(OSError):
-                    os.chdir(project_root)
+                    os.chdir(invocation_dir)
                 with contextlib.suppress(Exception):
                     cov_ctrl.stop()
                     cov_ctrl.save()

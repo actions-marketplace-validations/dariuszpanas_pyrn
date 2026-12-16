@@ -1974,6 +1974,23 @@ fn inspect_project_pytest_configs(
     }
 }
 
+/// Return flags preceding a clustered `-c` and any attached filename.
+/// Stop at value-taking flags such as `-kcase`, where the 'c' is data.
+fn config_file_option(token: &str) -> Option<(&str, Option<&str>)> {
+    if token == "--config-file" {
+        return Some(("", None));
+    }
+    if let Some(value) = token.strip_prefix("--config-file=") {
+        return Some(("", Some(value)));
+    }
+    let short = token.strip_prefix('-')?;
+    let tail = short.trim_start_matches(['v', 'q', 'x', 's', 'l', 'f', 'd']);
+    let value = tail.strip_prefix('c')?;
+    let prefix = &short[..short.len() - tail.len()];
+    let inline = (!value.is_empty()).then(|| value.strip_prefix('=').unwrap_or(value));
+    Some((prefix, inline))
+}
+
 fn parse_pytest_override_args(
     args: &[String],
     out_config_file: &mut Option<PathBuf>,
@@ -2009,18 +2026,11 @@ fn parse_pytest_override_args(
             i += 1;
             continue;
         }
-        if tok == "-c" || tok == "--config-file" {
-            if let Some(val) = args.get(i + 1) {
-                *out_config_file = Some(PathBuf::from(val));
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = tok
-            .strip_prefix("--config-file=")
-            .or_else(|| tok.strip_prefix("-c").filter(|s| !s.is_empty()))
+        if let Some((_, inline)) = config_file_option(tok)
+            && let Some(val) = inline.or_else(|| args.get(i + 1).map(String::as_str))
         {
-            *out_config_file = Some(PathBuf::from(rest));
-            i += 1;
+            *out_config_file = Some(PathBuf::from(val));
+            i += if inline.is_some() { 1 } else { 2 };
             continue;
         }
         if tok == "-o" || tok == "--override-ini" {
@@ -2566,6 +2576,51 @@ fn resolve_effective_discovery_config_with_env(
     }
 }
 
+/// Promote the winning pytest config to a single explicit option before the
+/// CLI infers its project root. A relative `-c` belongs to the caller, even
+/// when supplied by PYTEST_ADDOPTS or the pytest passthrough. Worker startup
+/// already removes shadowed config options from PYTEST_ADDOPTS.
+pub fn normalize_run_config_file(
+    config: &mut Option<PathBuf>,
+    passthrough: &mut Vec<String>,
+    env_addopts: Option<&str>,
+) -> Result<()> {
+    fn take_config(args: &mut Vec<String>) -> Result<Option<PathBuf>> {
+        let mut found = None;
+        let mut tokens = std::mem::take(args).into_iter();
+        while let Some(token) = tokens.next() {
+            if token == "--" {
+                args.push(token);
+                args.extend(tokens);
+                break;
+            }
+            let Some((prefix, inline)) = config_file_option(&token) else {
+                args.push(token);
+                continue;
+            };
+            if !prefix.is_empty() {
+                args.push(format!("-{prefix}"));
+            }
+            let file = inline
+                .map(str::to_owned)
+                .or_else(|| tokens.next().filter(|s| !s.starts_with('-')))
+                .filter(|s| !s.is_empty())
+                .context("missing value for -c/--config-file in pytest arguments")?;
+            found = Some(PathBuf::from(file));
+        }
+        Ok(found)
+    }
+
+    if let Some(file) = take_config(passthrough)? {
+        *config = Some(file);
+    } else if config.is_none()
+        && let Some(raw) = env_addopts
+    {
+        *config = take_config(&mut split_shell_tokens(raw))?;
+    }
+    Ok(())
+}
+
 /// Return configured pytest arguments in precedence order, before worker-only
 /// sanitization strips options that the supervisor must handle once per run.
 /// Keep the two sources separate so a trailing optional value cannot consume
@@ -2796,22 +2851,9 @@ pub fn effective_worker_pytest_args(
 }
 
 pub(crate) fn has_explicit_config_file_arg(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        if tok == "--" {
-            break;
-        }
-        if tok == "-c"
-            || tok == "--config-file"
-            || tok.starts_with("--config-file=")
-            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    args.iter()
+        .take_while(|s| *s != "--")
+        .any(|s| config_file_option(s).is_some())
 }
 
 pub(crate) fn strip_conflicting_short_cluster(
@@ -2898,7 +2940,7 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
     tokens: &[String],
     strip_config_file: bool,
 ) -> Vec<String> {
-    partition_addopts(tokens, strip_config_file).worker
+    partition_addopts(tokens, strip_config_file, |_| None).worker
 }
 
 struct AddoptsPartition<'a> {
@@ -2910,7 +2952,11 @@ struct AddoptsPartition<'a> {
 /// Use the same option arities as worker sanitization. In particular the
 /// argument to `--cov src`, a marker expression or a report filename must
 /// never narrow collection, even if it names an existing directory.
-fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsPartition<'_> {
+fn partition_addopts(
+    tokens: &[String],
+    strip_config_file: bool,
+    local_arity: impl Fn(&str) -> Option<bool>,
+) -> AddoptsPartition<'_> {
     const CONFLICTING_BOOL: &[&str] = &[
         "-f",
         "--looponfail",
@@ -3077,6 +3123,11 @@ fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsParti
         "--setup-show",
         "--setupplan",
         "--setup-plan",
+        "--reuse-db",
+        "--create-db",
+        "--nomigrations",
+        "--no-migrations",
+        "--migrations",
     ];
 
     let mut kept = Vec::with_capacity(tokens.len());
@@ -3178,6 +3229,15 @@ fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsParti
             && !short_tail
                 .is_some_and(|s| s.is_empty() || s.starts_with(['c', 'k', 'm', 'o', 'p', 'r', 'W']))
         {
+            if let Some(takes_value) = local_arity(tok) {
+                kept.push(tok.to_owned());
+                i += 1;
+                if takes_value {
+                    kept.push(tokens[i].clone());
+                    i += 1;
+                }
+                continue;
+            }
             // A plugin may accept more than one argument. Keep the complete
             // group as passthrough data until another option starts.
             kept.push(tok.to_owned());
@@ -3243,6 +3303,53 @@ pub(crate) fn expand_run_pyargs(
     }
 }
 
+// Only inspect a local option declaration for otherwise ambiguous arguments.
+// Do not execute conftest during discovery or guess the arity of custom actions.
+fn local_plugin_options(project_root: &Path) -> BTreeMap<String, bool> {
+    let mut options = BTreeMap::new();
+    let Ok(source) = fs::read_to_string(project_root.join("conftest.py")) else {
+        return options;
+    };
+    let Ok(module) = ruff_python_parser::parse_module(&source) else {
+        return options;
+    };
+    for stmt in &module.syntax().body {
+        let Stmt::FunctionDef(hook) = stmt else {
+            continue;
+        };
+        if hook.name.as_str() != "pytest_addoption" {
+            continue;
+        }
+        for stmt in &hook.body {
+            let Stmt::Expr(expr) = stmt else { continue };
+            let Expr::Call(call) = expr.value.as_ref() else {
+                continue;
+            };
+            if !matches!(call.func.as_ref(), Expr::Attribute(attr) if attr.attr.as_str() == "addoption")
+                || call.arguments.find_keyword("nargs").is_some()
+                || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+            {
+                continue;
+            }
+            let takes_value = match call.arguments.find_keyword("action").map(|kw| &kw.value) {
+                None => true,
+                Some(Expr::StringLiteral(s)) => match s.value.to_str() {
+                    "store_true" | "store_false" | "store_const" | "count" => false,
+                    "store" | "append" => true,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            for arg in &call.arguments.args {
+                if let Expr::StringLiteral(s) = arg {
+                    options.insert(s.value.to_str().to_owned(), takes_value);
+                }
+            }
+        }
+    }
+    options
+}
+
 pub(crate) fn configured_run_targets(
     project_root: &Path,
     sources: &[&[String]],
@@ -3251,11 +3358,12 @@ pub(crate) fn configured_run_targets(
 ) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     let cwd = project_root.join(invocation_dir.unwrap_or_default());
+    let local_options = std::cell::LazyCell::new(|| local_plugin_options(project_root));
     let pyargs = sources
         .iter()
         .any(|args| pyrn_core::config::args_enable_pyargs(args));
     for args in sources {
-        let parsed = partition_addopts(args, false);
+        let parsed = partition_addopts(args, false, |flag| local_options.get(flag).copied());
         for (flag, value) in parsed.ambiguous {
             // Unknown plugins often accept ordinary words (--case sample).
             // Never let such an argument silently select a passing subset.
@@ -7293,14 +7401,19 @@ impl SharedDiscoveryCache {
         canon
     }
 
-    fn probe(&self, base: &Path, mod_path: &str) -> Option<PathBuf> {
+    fn probe(
+        &self,
+        base: &Path,
+        mod_path: &str,
+        recorder: Option<&mut PluginProbeRecorder>,
+    ) -> Option<PathBuf> {
         let key = (base.to_path_buf(), mod_path.to_owned());
         if let Ok(guard) = self.probe_cache.read()
             && let Some(hit) = guard.get(&key)
         {
             return hit.clone();
         }
-        let found = probe_module_under_base(base, mod_path, None, Some(self));
+        let found = probe_module_under_base(base, mod_path, recorder, Some(self));
         if let Ok(mut guard) = self.probe_cache.write() {
             guard.insert(key, found.clone());
         }
@@ -7402,14 +7515,15 @@ impl SharedDiscoveryCache {
     fn get_or_parse_module(
         &self,
         target_file: &Path,
-        canon_target: &Path,
+        key: &Path,
+        read_source: impl FnOnce() -> Option<String>,
     ) -> Option<Arc<CachedParsedModule>> {
         if let Ok(guard) = self.parsed_module_cache.read()
-            && let Some(hit) = guard.get(canon_target)
+            && let Some(hit) = guard.get(key)
         {
             return Some(Arc::clone(hit));
         }
-        let content = read_text_lossy(target_file)?;
+        let content = read_source()?;
         let (logical_lines, line_numbers) = grouping::module_lines(target_file, &content);
         let base_fixtures =
             parse_conftest_module_fixtures_from_lines(&content, &logical_lines, &line_numbers);
@@ -7420,7 +7534,7 @@ impl SharedDiscoveryCache {
             base_fixtures,
         });
         if let Ok(mut guard) = self.parsed_module_cache.write() {
-            guard.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+            guard.insert(key.to_path_buf(), Arc::clone(&parsed));
         }
         Some(parsed)
     }
@@ -7547,18 +7661,11 @@ fn check_dir_may_exist(
     cache: Option<&SharedDiscoveryCache>,
     recorder: Option<&mut PluginProbeRecorder>,
 ) -> bool {
-    if let Some(rec) = recorder {
-        if raw_dir_may_exist(dir) {
-            true
-        } else {
-            rec.record_negative_dir(dir);
-            false
-        }
-    } else if let Some(c) = cache {
-        c.dir_may_exist(dir)
-    } else {
-        raw_dir_may_exist(dir)
+    let exists = cache.map_or_else(|| raw_dir_may_exist(dir), |c| c.dir_may_exist(dir));
+    if !exists && let Some(rec) = recorder {
+        rec.record_negative_dir(dir);
     }
+    exists
 }
 
 fn join_module_rel_dir(base: &Path, mod_name: &str) -> Option<PathBuf> {
@@ -7652,10 +7759,8 @@ fn resolve_module_file_with_cache(
         for _ in 1..dots {
             base = base.parent()?;
         }
-        return if recorder.is_none()
-            && let Some(c) = cache
-        {
-            c.probe(base, module_name)
+        return if let Some(c) = cache {
+            c.probe(base, module_name, recorder)
         } else {
             probe_module_under_base(base, module_name, recorder, cache)
         };
@@ -7667,10 +7772,8 @@ fn resolve_module_file_with_cache(
 
     let parent = current_file.parent();
     if let Some(p) = parent {
-        let found = if recorder.is_none()
-            && let Some(c) = cache
-        {
-            c.probe(p, module_name)
+        let found = if let Some(c) = cache {
+            c.probe(p, module_name, recorder.as_deref_mut())
         } else {
             probe_module_under_base(p, module_name, recorder.as_deref_mut(), cache)
         };
@@ -7691,10 +7794,8 @@ fn resolve_module_file_with_cache(
         if parent == Some(base.as_path()) {
             continue;
         }
-        let found = if recorder.is_none()
-            && let Some(c) = cache
-        {
-            c.probe(base, module_name)
+        let found = if let Some(c) = cache {
+            c.probe(base, module_name, recorder.as_deref_mut())
         } else {
             probe_module_under_base(base, module_name, recorder.as_deref_mut(), cache)
         };
@@ -15982,6 +16083,24 @@ fn scan_module_level_fixture_bindings(
     let child_track_helpers = track_helpers_requested && !site_plugin_mode;
     let track_local_helpers = strict_conftest_mode && child_track_helpers;
     let may_have_pytest_hook = content.contains("pytest_");
+    // Imported libraries often have thousands of statements with no
+    // pytest configuration or conftest references. Avoid lexing each
+    // statement again for those two checks. Keep the full checks for
+    // line continuations and the case-insensitive conftest comparison.
+    let continued = site_plugin_mode && (content.contains("\\\n") || content.contains("\\\r"));
+    let check_site_config = site_plugin_mode
+        && (continued
+            || [
+                "addinivalue_line",
+                "usefixtures",
+                "_inicache",
+                "override_ini",
+                "inicfg",
+            ]
+            .iter()
+            .any(|token| content.contains(token)));
+    let check_site_conftest =
+        site_plugin_mode && (continued || content.to_ascii_lowercase().contains("conftest"));
     let track_conftest_reg = ctx.track_conftest_registration;
     // Do not expand parallel execution for xdist-only suites using a shared fallback ID.
     // Only direct package conftests can opt in. Startup hooks and plugins retain their checks.
@@ -16065,14 +16184,14 @@ fn scan_module_level_fixture_bindings(
         // or any helper/hook body, so detect it everywhere outside `if TYPE_CHECKING:`.
         if contains_pluginmanager_register(code)
             || contains_non_readonly_pluginmanager_access_with_bool(code, allow_bool_pm_getter)
-            || (site_plugin_mode && site_plugin_config_mutation_is_dynamic(code))
+            || (check_site_config && site_plugin_config_mutation_is_dynamic(code))
         {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
         }
         if strict_conftest_mode
             && (contains_conftest_pluginmanager_access(code, allow_bool_pm_getter)
-                || (site_plugin_mode && stmt_imports_or_accesses_conftest(code)))
+                || (check_site_conftest && stmt_imports_or_accesses_conftest(code)))
         {
             summary.has_unresolved_package_fixture = true;
             summary.has_conftest_plugin_registration = true;
@@ -19482,10 +19601,16 @@ fn parse_module_fixtures_recursive_inner(
         });
     active_stack.insert(canon.clone());
     let mut outcome = FixtureScanOutcome::default();
-    let summary = if ctx.recorder.is_none()
-        && let Some(shared) = ctx.shared
-    {
-        let Some(cached_mod) = shared.get_or_parse_module(file_path, &canon) else {
+    let summary = if let Some(shared) = ctx.shared {
+        // Retain proof for every spelling of a path, including symlinks.
+        let key = if ctx.recorder.is_some() {
+            file_path
+        } else {
+            &canon
+        };
+        let Some(cached_mod) =
+            shared.get_or_parse_module(file_path, key, || ctx.read_source(file_path))
+        else {
             active_stack.remove(&canon);
             return (
                 ConftestFixtureSummary::default(),
@@ -21890,8 +22015,14 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     let mut rec = entry_rec.unwrap_or_default();
                     let mut plug_stack = HashSet::new();
                     let mut plug_memo = LocalFixtureMemo::new();
+                    // A cyclic import can visit the same module under many
+                    // different ancestor stacks. Reuse its syntax and probes,
+                    // but never borrow another plugin's recording: each
+                    // persisted summary needs its own complete proof.
+                    let scan =
+                        use_shared_cache.then(|| SharedDiscoveryCache::new(root_canon, pythonpath));
                     let mut ctx = FixtureScanCtx {
-                        shared: None,
+                        shared: scan.as_ref(),
                         package_config: None,
                         plugin_pythonpath: None,
                         recorder: Some(&mut rec),
@@ -27102,6 +27233,20 @@ pub struct RepoFingerprint {
 
 #[cfg(unix)]
 const FINGERPRINT_RACY_WINDOW_NS: u128 = 2_500_000_000;
+
+// A same-size overwrite can restore mtime while two changes still share
+// one filesystem ctime tick. Never trust a hash recorded inside either
+// timestamp's uncertainty window, even on a later scan.
+#[cfg(unix)]
+fn recent_repo_stat(now_ns: u128, mtime_ns: u128, ctime_ns: i128) -> bool {
+    let Ok(changed) = u128::try_from(ctime_ns) else {
+        return true;
+    };
+    mtime_ns == 0
+        || changed == 0
+        || now_ns.saturating_sub(mtime_ns.max(changed)) < FINGERPRINT_RACY_WINDOW_NS
+}
+
 const FINGERPRINT_MAX_ASSET_HASH_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_STAT_HASH_CACHE_ENTRIES: usize = 65_536;
@@ -27767,9 +27912,7 @@ fn scan_repo_fingerprint_impl(
     {
         let cache_guard = repo_stat_hash_cache().read().ok();
         for (idx, ent) in entries.iter().enumerate() {
-            let is_racy = ent.mtime_ns == 0
-                || now_ns <= ent.mtime_ns
-                || now_ns.saturating_sub(ent.mtime_ns) < FINGERPRINT_RACY_WINDOW_NS;
+            let is_racy = recent_repo_stat(now_ns, ent.mtime_ns, ent.ctime_ns);
             let cached_hit = if !ent.is_symlink && !is_racy {
                 cache_guard
                     .as_ref()
@@ -27948,6 +28091,18 @@ pub fn diff_changed_test_files(prev: &RepoFingerprint, curr: &RepoFingerprint) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn restored_mtime_cannot_bypass_recent_change_time() {
+        let now = FINGERPRINT_RACY_WINDOW_NS * 4;
+        let aged = now - FINGERPRINT_RACY_WINDOW_NS;
+        assert!(!recent_repo_stat(now, aged, aged as i128));
+        assert!(recent_repo_stat(now, aged + 1, aged as i128));
+        for change in [-1, 0, aged as i128 + 1, now as i128, now as i128 + 1] {
+            assert!(recent_repo_stat(now, aged, change));
+        }
+    }
 
     #[test]
     fn package_scope_evidence_distinguishes_delegation_from_direct_generators() {
@@ -28414,6 +28569,23 @@ mod tests {
             fp_v1.core_epoch, fp_v2.core_epoch,
             "scan_repo_fingerprint must include src/demo/target/models.py"
         );
+    }
+
+    #[test]
+    fn run_config_file_preserves_other_flags_and_stops_at_pytest_delimiter() {
+        let mut config = None;
+        let mut args = split_shell_tokens("-kcase -- -c ignored.ini");
+        normalize_run_config_file(&mut config, &mut args, Some("-c 'env file.ini'")).unwrap();
+        assert_eq!(config, Some(PathBuf::from("env file.ini")));
+        assert_eq!(args, ["-kcase", "--", "-c", "ignored.ini"]);
+        let mut args = split_shell_tokens("-cfirst.ini -qvc=last.ini -x");
+        normalize_run_config_file(&mut config, &mut args, None).unwrap();
+        assert_eq!(config, Some(PathBuf::from("last.ini")));
+        assert_eq!(args, ["-qv", "-x"]);
+        for invalid in ["-c", "--config-file=", "-c --cov"] {
+            let mut args = split_shell_tokens(invalid);
+            assert!(normalize_run_config_file(&mut config, &mut args, None).is_err());
+        }
     }
 
     #[test]

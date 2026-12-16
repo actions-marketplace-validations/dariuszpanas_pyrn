@@ -740,6 +740,7 @@ class Mode(Enum):
 
 LOG = logging.getLogger(__name__)
 LOG.getChild("payments")
+LOG.addHandler(logging.NullHandler())
 CONSTANTS = (re.compile("abc"), timezone.utc, Decimal("1.5"), UUID(int=1))
 RESOURCES = {"logger": LOG, "mode": Mode.NORMAL, "state": State}
 if find_spec("sqlalchemy"):
@@ -763,6 +764,7 @@ def resources():
         r#"def test_clean(resources):
     assert not resources["logger"].disabled
     assert not resources["logger"].getChild("payments").disabled
+    assert resources["logger"].handlers[0].level == 0
     assert not resources["state"].labels
     assert not hasattr(resources["mode"], "dirty")
     if "engine" in resources:
@@ -775,6 +777,9 @@ def test_change(resources):
 
 def test_child(resources):
     resources["logger"].getChild("payments").disabled = True
+
+def test_handler(resources):
+    resources["logger"].handlers[0].setLevel(40)
 
 def test_enum(resources):
     resources["state"].labels.append("dirty")
@@ -791,7 +796,7 @@ def test_enum(resources):
     let handle = start_daemon(&repo, &cache, &python, 1).await;
     let mut checks = Vec::new();
     for name in [
-        "clean", "clean", "change", "clean", "child", "clean", "enum", "clean",
+        "clean", "clean", "change", "clean", "child", "clean", "enum", "clean", "handler", "clean",
     ] {
         cfg.targets = vec![format!("test_resources.py::test_{name}")];
         let report = execute_via_daemon(&cfg).await.unwrap();
@@ -802,9 +807,381 @@ def test_enum(resources):
         assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
     }
     assert_eq!(checks[0].1, checks[1].1);
-    for change in [2, 4, 6] {
+    for change in [2, 4, 6, 8] {
         assert_eq!(checks[change - 1].1, checks[change].1);
         assert_ne!(checks[change].1, checks[change + 1].1);
+    }
+}
+
+#[tokio::test]
+async fn initialized_resources_reuse_only_verified_stateless_requests() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !std::process::Command::new(&python)
+        .args([
+            "-c",
+            "from importlib.util import find_spec as find\n\
+             web = find('starlette') and (find('httpx') or find('httpx2'))\n\
+             raise SystemExit(not (find('sqlalchemy') or web))",
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os, pytest
+from importlib.util import find_spec
+from pathlib import Path
+
+client = engine = None
+if find_spec("starlette") and (find_spec("httpx") or find_spec("httpx2")):
+    from starlette.testclient import TestClient
+    if find_spec("fastapi"):
+        from fastapi import FastAPI as App
+    else:
+        from starlette.applications import Starlette as App
+    client = TestClient(App())
+    assert client.get("/").status_code == 404
+    original = client.cookies.jar._now, client.cookies.jar._policy._now
+
+if find_spec("sqlalchemy"):
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+    engine = create_engine("sqlite://", poolclass=NullPool)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("SELECT 1")
+    del connection
+
+@pytest.fixture
+def resources():
+    (Path(__file__).parent.parent / "pid").write_text(str(os.getpid()))
+    if client is not None:
+        jar = client.cookies.jar
+        assert jar._now is original[0] and jar._policy._now is original[1]
+        assert "dirty" not in client.cookies
+    return client, engine
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_app.py",
+        r#"def test_stateless(resources):
+    client, engine = resources
+    if client is not None:
+        assert client.get("/").status_code == 404
+        # Even intentional edits cannot escape into the next request.
+        client.cookies.jar._now = -55
+    if engine is not None:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar() == 1
+
+def test_dirty(resources):
+    client, engine = resources
+    if client is not None:
+        client.cookies.set("dirty", "yes")
+    if engine is not None:
+        engine.dispose()
+"#,
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let mut runs = Vec::new();
+    for name in ["stateless", "stateless", "dirty", "stateless"] {
+        cfg.targets = vec![format!("test_app.py::test_{name}")];
+        let report = execute_via_daemon(&cfg).await;
+        runs.push((report, fs::read_to_string(tmp.path().join("pid"))));
+    }
+    stop_daemon(&repo, &cache, &python, handle).await;
+    let mut pids = Vec::new();
+    for (report, pid) in runs {
+        let report = report.unwrap();
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+        pids.push(pid.unwrap());
+    }
+    assert_eq!(pids[0], pids[1]);
+    assert_eq!(pids[1], pids[2]);
+    assert_ne!(pids[2], pids[3]);
+}
+
+#[tokio::test]
+async fn retired_application_workers_serve_queued_and_idle_runs_once() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let events = tmp.path().join("events");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os, pytest
+from pathlib import Path
+from importlib.util import find_spec
+
+def record(phase):
+    with (Path(__file__).parent.parent / "events").open("a") as log:
+        print(phase, os.getpid(), file=log)
+
+record("boot")
+clients = []
+if find_spec("starlette") and (find_spec("httpx") or find_spec("httpx2")):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.responses import JSONResponse
+    from starlette.testclient import TestClient
+
+    async def echo(request):
+        return JSONResponse(await request.json())
+
+    clients.append(TestClient(Starlette(routes=[Route("/", echo, methods=["POST"])])))
+    if find_spec("fastapi"):
+        from fastapi import FastAPI
+        from pydantic import BaseModel
+
+        class Body(BaseModel):
+            count: int
+        app = FastAPI()
+        @app.post("/")
+        async def validated(body: Body):
+            return body
+        clients.append(TestClient(app))
+
+for client in clients:
+    client.headers["authorization"] = os.getenv("ORDERS_TEST_TOKEN", "initial")
+
+engine = None
+if find_spec("sqlalchemy"):
+    from sqlalchemy import create_engine
+    engine = create_engine("sqlite://")
+
+@pytest.fixture
+def resources():
+    record("use")
+    return clients, engine
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_app.py",
+        r#"import os
+
+def test_request(resources):
+    clients, engine = resources
+    for client in clients:
+        assert client.headers["authorization"] == os.environ["ORDERS_TEST_TOKEN"]
+        assert client.post("/", json={"count": 3}).json() == {"count": 3}
+        if hasattr(client.app, "openapi"):
+            assert client.post("/", json={"count": "bad"}).status_code == 422
+        client.headers["authorization"] = "previous request"
+    if engine is not None:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("create table per_request (id integer)")
+            conn.exec_driver_sql("insert into per_request values (42)")
+            assert conn.exec_driver_sql("select id from per_request").scalar() == 42
+        engine.dispose()
+    if not clients and engine is None:
+        clients.append("dirty")
+"#,
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        targets: vec!["test_app.py".to_owned()],
+        cache_dir: Some(cache.clone()),
+        env_overrides: [
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+            (
+                "ORDERS_TEST_TOKEN".to_owned(),
+                std::process::id().to_string(),
+            ),
+        ]
+        .into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    // Queue identical requests before either can finish. The second one
+    // must claim a fresh pool, without also booting an idle replacement.
+    let (a, b) = tokio::join!(execute_via_daemon(&cfg), execute_via_daemon(&cfg));
+    for _ in 0..200 {
+        if let Ok(DaemonResponse::Status {
+            workers_total: 1, ..
+        }) = daemon_status(&repo, &python, SlotRole::Agent, Some(&cache)).await
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let idle = execute_via_daemon(&cfg).await;
+    cfg.trace = true;
+    let traced = execute_via_daemon(&cfg).await;
+    stop_daemon(&repo, &cache, &python, handle).await;
+
+    let [a, b, idle, traced] = [a, b, idle, traced].map(Result::unwrap);
+    for report in [&a, &b, &idle, &traced] {
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+        let queued = report.daemon_queue_ms.expect("daemon queue duration");
+        assert!(
+            report.wall_ms >= queued + report.pool_ready_ms,
+            "{report:?}"
+        );
+    }
+    assert!(a.daemon_queue_ms.max(b.daemon_queue_ms).unwrap() > 0);
+    // Both requests start workers: the first changes the boot environment,
+    // the second claims the retired pool. No wall-clock speed threshold.
+    assert!(a.pool_ready_ms > 0 && b.pool_ready_ms > 0);
+    assert_eq!(idle.pool_ready_ms, 0);
+    assert!(!traced.traces.is_empty());
+    let log = fs::read_to_string(events).unwrap();
+    // The first run can change daemon startup flags. Count boots between
+    // actual executions, ignoring initial startup and post-reply refill.
+    let mut pids = BTreeSet::new();
+    let mut boots = 0;
+    for line in log.lines() {
+        let (phase, pid) = line.split_once(' ').unwrap();
+        if phase == "boot" {
+            boots += 1;
+        } else {
+            if !pids.is_empty() {
+                assert_eq!(boots, 1, "{log}");
+            }
+            assert!(pids.insert(pid), "{log}");
+            boots = 0;
+        }
+    }
+    assert_eq!(pids.len(), 4, "{log}");
+}
+
+#[tokio::test]
+async fn queued_one_shot_reports_session_fixture_teardown_before_reply() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"from pathlib import Path
+import pytest, warnings
+
+seen = []
+@pytest.fixture(scope="session")
+def resource():
+    path = Path(__file__).parent.parent / "used"
+    second = path.exists()
+    path.touch()
+    yield seen
+    if second:
+        warnings.warn("second session warning")
+        raise RuntimeError("second session failure")
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_use.py",
+        "def test_use(resource):\n    assert not resource\n    resource.append(1)\n",
+    );
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        targets: vec!["test_use.py".into()],
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let (a, b) = tokio::join!(execute_via_daemon(&cfg), execute_via_daemon(&cfg));
+    stop_daemon(&repo, &cache, &python, handle).await;
+    let mut reports = [a.unwrap(), b.unwrap()];
+    reports.sort_by_key(|r| r.exit_code);
+    let [first, second] = reports;
+    assert_eq!((first.exit_code, first.passed), (0, 1), "{first:?}");
+    assert_eq!((second.exit_code, second.errors), (1, 1), "{second:?}");
+    assert_eq!(second.session_finalization_required, Some(true));
+    assert!(second.results.iter().any(|r| {
+        r.longrepr
+            .as_deref()
+            .is_some_and(|s| s.contains("second session failure"))
+    }));
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| w.message == "second session warning")
+    );
+}
+
+#[tokio::test]
+async fn rejected_request_cannot_refill_a_retired_nested_conftest_as_root() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "nested/conftest.py",
+        r#"import pytest
+
+def pytest_addoption(parser):
+    parser.addoption("--nested-only", default="nested")
+
+state = []
+@pytest.fixture
+def dirty():
+    state.append(1)
+"#,
+    );
+    write_rel(
+        &repo,
+        "nested/test_dirty.py",
+        "def test_dirty(dirty, request): assert request.config.getoption('nested_only') == 'nested'\n",
+    );
+    write_rel(
+        &repo,
+        "test_root.py",
+        "def test_root(request): assert request.config.getoption('nested_only', None) is None\n",
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        targets: vec!["nested/test_dirty.py".into()],
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let nested = execute_via_daemon(&cfg).await;
+    cfg.targets = vec!["missing.py".into()];
+    let rejected = execute_via_daemon(&cfg).await;
+    // Allow the old idle refill to wake before requesting the root file.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cfg.targets = vec!["test_root.py".into()];
+    let root = execute_via_daemon(&cfg).await;
+    stop_daemon(&repo, &cache, &python, handle).await;
+    assert!(rejected.is_err(), "{rejected:?}");
+    for report in [nested.unwrap(), root.unwrap()] {
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
     }
 }
 

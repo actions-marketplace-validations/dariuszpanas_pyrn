@@ -23,6 +23,14 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Let queued daemon requests start fresh workers when a previous run
+  retired the entire pool. Report their session teardown failures (#524).
+- Reduce tracing callbacks in dependency loops over scalar values. Recheck
+  arguments and global bindings when a helper runs again (#525).
+- Reuse parsed plugin sources and filesystem checks during discovery.
+  Avoid a second bytecode sweep when starting the rest of a cold pool (#526).
+- Give new workers a chance to take a second short file while keeping
+  work available to faster workers when a peer falls behind (#527).
 - Require Python 3.12+ and pytest 8.4+ in the test environment. Run
   `pyrn doctor` to check your interpreter. Older installations get an
   upgrade message before test collection. The worker uses Python's
@@ -41,6 +49,30 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Combine configured and command-line coverage targets, enforce the effective
+  coverage threshold and collect one JUnit report across workers (#533).
+- Recheck inputs shared through Python caches, callbacks and generators.
+  Track files, listings and environment values used by pytest plugins while
+  excluding pytest's own terminal sizing from test dependencies (#534, #535).
+- Check changes to Django settings, external Python import roots and data
+  files inside source packages during impact selection (#536).
+- Collect tests in bracketed directories and handle overlapping test paths,
+  plugin switches and strict warning filters on pytest 9 (#537).
+- Avoid repeated worker startup for ordinary test packages. Limit small
+  daemon pools and include waiting for the daemon in elapsed time (#538, #540).
+- Reuse verified hashes for smaller Python modules on NTFS and supervise
+  timed-out worker processes with Windows jobs (#539).
+- Find the same project from subdirectories across commands and prefer an
+  active virtual environment in the GitHub Action (#541).
+- Detect recent Unix file changes even when a same-size rewrite restores
+  the original modification time (#542).
+- Keep tracing when application code removes or replaces `sys._getframe`
+  during a test (#531).
+- Avoid repeated stack walks for dependency inputs already shared across
+  tests. Keep tracking new values and changes to the environment (#529).
+- Explain when pytest plugins or session hooks prevent result reuse.
+  Skip further cache-only tracing once the session cannot save results,
+  and keep explicit traces complete (#530).
 - Keep unchanged daemon workers warm with common conftest constants, loggers,
   clients and engines. Recheck their state before reuse (#514).
 - Reduce call tracing overhead in hot loops and reuse hashes for large

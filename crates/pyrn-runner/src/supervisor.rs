@@ -1,7 +1,7 @@
 //! Async Tokio worker pool supervisor with:
 //! - Loopback TCP NDJSON worker control (zero stdout corruption)
 //! - Container-aware physical-core resource budgeting (`ResourceBudget`)
-//! - Per-test hard watchdog timeouts + process-tree termination (Windows & Unix, zero unsafe)
+//! - Per-test hard watchdog timeouts + process-tree termination (Windows & Unix)
 //! - Crash/segfault isolation with automatic worker respawn & exact remaining-item requeue
 //!   (including crash/timeout recovery during `--reruns` flake verification!)
 //! - Optional embedded PEP 669 + PEP 578 + `os.environ` dynamic tracing (`--trace`)
@@ -653,16 +653,18 @@ impl LiveWorker {
                     "worker {} session shutdown failed: {err}",
                     self.worker_id
                 ));
-                kill_process_tree(self.pid, &mut self.child).await;
+                self.hard_kill().await;
             }
             Err(()) => {
                 errors.push(format!(
                     "worker {} session shutdown timed out before completion",
                     self.worker_id
                 ));
-                kill_process_tree(self.pid, &mut self.child).await;
+                self.hard_kill().await;
             }
         }
+        #[cfg(windows)]
+        drop(self.sandbox.worker_job.take());
         if async_sandbox_cleanup && let Some(dir) = self.sandbox.take_deferred_cleanup_dir() {
             tokio::task::spawn_blocking(move || {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -676,6 +678,14 @@ impl LiveWorker {
     }
 
     pub async fn hard_kill(&mut self) {
+        // Closing the job kills surviving grandchildren even if the worker
+        // has already exited and its PID no longer identifies this tree.
+        #[cfg(windows)]
+        if let Some(job) = self.sandbox.worker_job.take() {
+            drop(job);
+            let _ = self.child.wait().await;
+            return;
+        }
         kill_process_tree(self.pid, &mut self.child).await;
     }
 
@@ -712,6 +722,10 @@ impl LiveWorker {
 
 impl Drop for LiveWorker {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.sandbox.worker_job.take().is_some() {
+            return;
+        }
         kill_process_tree_best_effort(self.pid, &mut self.child);
     }
 }
@@ -981,6 +995,8 @@ pub async fn spawn_worker_with_generation(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn Python worker via {}", spec.python_exe))?;
+    #[cfg(windows)]
+    let sandbox = sandbox.attach_worker(&child);
     let pid = child.id().unwrap_or(0);
 
     let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
@@ -1279,6 +1295,8 @@ fn spawn_single_worker_slot(
     let child = cmd
         .spawn()
         .with_context(|| format!("spawn Python worker {worker_id}"))?;
+    #[cfg(windows)]
+    let sandbox = sandbox.attach_worker(&child);
     let pid = child.id().unwrap_or(0);
     // Wrap immediately in `LaunchedProcess` so any early return or unwind kills the whole
     // worker process tree (`kill_process_tree_best_effort`) rather than only the direct child.
@@ -1361,9 +1379,17 @@ fn launch_worker_processes(
     spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
     first_slot: usize,
+    prepared_prefix: Option<&Path>,
 ) -> Result<Vec<LaunchedWorker>> {
+    if lanes.is_empty() {
+        return Ok(Vec::new());
+    }
     let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
-    if let Some(ref prefix) = pycache_prefix {
+    // A real worker may have already swept this checkout for this cold
+    // pool. Never carry this hint across requests, roots or prefixes.
+    if let Some(ref prefix) = pycache_prefix
+        && Some(prefix.as_path()) != prepared_prefix
+    {
         let _ = invalidate_stale_pycache(prefix, &spec.project_root);
     }
     let use_selective_pycache = pycache_prefix.is_some()
@@ -1387,7 +1413,7 @@ pub async fn spawn_worker_pool(
     lanes: &[ResourceLane],
 ) -> Result<Vec<LiveWorker>> {
     let expected_count = lanes.len();
-    let mut launched = launch_worker_processes(spec, lanes, 0)?;
+    let mut launched = launch_worker_processes(spec, lanes, 0, None)?;
 
     let expected_ids: HashSet<String> = launched.iter().map(|lw| lw.worker_id.clone()).collect();
     let max_inflight = expected_count.saturating_mul(4).max(32);
@@ -1608,12 +1634,14 @@ async fn accept_matching_worker(
     }
 }
 
-/// Kill worker and its entire child process tree (safe, zero `unsafe`).
+/// Process-tree cleanup for Unix workers and Windows launchers without a job.
 pub async fn kill_process_tree(pid: u32, child: &mut Child) {
     #[cfg(windows)]
     {
-        // A Windows process ID may be reused once the child has been reaped.
-        if pid != 0 && child.id().is_some() {
+        // Never use a worker-reported PID. Only the child handle reserves
+        // the launcher PID until the supervisor reaps it.
+        let _ = pid;
+        if let Some(pid) = child.id().filter(|&pid| pid != 0) {
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
@@ -1655,11 +1683,19 @@ pub async fn execute_cold_run_with_exclusions(
         None,
         None,
         None,
-        None,
+        ColdCache::default(),
         true,
         None,
     ))
     .await
+}
+
+/// Only the cache population pass may stop implicit tracing when a
+/// session-wide veto makes all result writes impossible.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ColdCache<'a> {
+    pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
+    pub(crate) trace_for_seed_only: bool,
 }
 
 /// Execute a cold one-shot test run using an explicit authoritative `PyrnConfig` (e.g. from `--base`).
@@ -1669,6 +1705,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
     graph: Option<&DependencyGraph>,
+    cache: ColdCache<'_>,
 ) -> Result<RunReport> {
     Box::pin(execute_cold_run_inner(
         cfg,
@@ -1676,29 +1713,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
         auth_pyrn_cfg,
         auth_base_cfg_dir,
         graph,
-        None,
-        true,
-        None,
-    ))
-    .await
-}
-
-/// Offer conditional cache checks only to the initial one-shot Verify pass.
-pub(crate) async fn execute_cold_run_with_item_checks(
-    cfg: &RunConfig,
-    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
-    auth_pyrn_cfg: Option<&PyrnConfig>,
-    auth_base_cfg_dir: Option<&Path>,
-    graph: Option<&DependencyGraph>,
-    item_checks: &BTreeMap<String, String>,
-) -> Result<RunReport> {
-    Box::pin(execute_cold_run_inner(
-        cfg,
-        exclude_nodeids_by_file,
-        auth_pyrn_cfg,
-        auth_base_cfg_dir,
-        graph,
-        Some(item_checks),
+        cache,
         true,
         None,
     ))
@@ -1722,7 +1737,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
         auth_pyrn_cfg,
         auth_base_cfg_dir,
         graph,
-        None,
+        ColdCache::default(),
         false,
         Some(&mut streamed_live),
     ))
@@ -1797,7 +1812,7 @@ async fn execute_cold_run_inner(
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
     graph: Option<&DependencyGraph>,
-    item_checks: Option<&BTreeMap<String, String>>,
+    cold_cache: ColdCache<'_>,
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
@@ -2267,7 +2282,7 @@ async fn execute_cold_run_inner(
             hints,
             &spawn_spec.extra_pytest_args,
         );
-        if let Some(checks) = item_checks {
+        if let Some(checks) = cold_cache.item_checks {
             queue.prefer_item_checks(checks, herm_w, &spawn_spec.extra_pytest_args);
         }
     }
@@ -2298,7 +2313,7 @@ async fn execute_cold_run_inner(
             t_pool,
             t_start,
             cov_shard_dir.as_deref(),
-            item_checks,
+            cold_cache,
         ))
         .await?;
 
@@ -2537,6 +2552,7 @@ impl SessionFinalization {
 struct PoolExecState {
     testrun_uid: String,
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
+    trace_for_seed_only: bool,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
     shared_collected: Arc<Mutex<Vec<String>>>,
@@ -2644,6 +2660,7 @@ impl PoolExecState {
             testrun_uid: generate_auth_token(),
             shared_queue: Arc::new(Mutex::new(queue)),
             item_checks: None,
+            trace_for_seed_only: false,
             shared_results: Arc::new(Mutex::new(Vec::new())),
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
@@ -2717,6 +2734,7 @@ impl PoolExecState {
         let fast_path = cfg.fast_path;
         let ndjson = cfg.ndjson;
         let trace = cfg.trace;
+        let trace_for_seed_only = self.trace_for_seed_only;
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let reflect_symbol_lines = cfg.reflect_symbol_lines.clone().map(Arc::new);
@@ -2767,6 +2785,7 @@ impl PoolExecState {
                 fast_path,
                 ndjson,
                 trace,
+                trace_for_seed_only,
                 trace_granularity,
                 trace_symbols,
                 reflect_symbol_lines,
@@ -3476,6 +3495,7 @@ impl PoolExecState {
             workers_requested,
             worker_limit_reason: worker_limit_reason.to_owned(),
             wall_ms,
+            daemon_queue_ms: None,
             discovery_ms,
             pool_ready_ms,
             tia_parse_ms: 0,
@@ -3563,7 +3583,7 @@ async fn spawn_and_execute_cold_streaming(
     t_pool: Instant,
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
-    item_checks: Option<&BTreeMap<String, String>>,
+    cold_cache: ColdCache<'_>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     spawn_and_execute_cold_streaming_with_cancel(
         base_spec,
@@ -3577,7 +3597,7 @@ async fn spawn_and_execute_cold_streaming(
         t_pool,
         t_start,
         run_cov_shard_dir,
-        item_checks,
+        cold_cache,
         None,
     )
     .await
@@ -3596,7 +3616,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     t_pool: Instant,
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
-    item_checks: Option<&BTreeMap<String, String>>,
+    cold_cache: ColdCache<'_>,
     cancel_notify: Option<Arc<Notify>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     let expected_count = lanes.len();
@@ -3617,7 +3637,11 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     respawn_spec.port = respawn_port;
 
     let first_slot = usize::from(primed.is_some());
-    let launched_vec = launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot)?;
+    let prepared = primed
+        .as_ref()
+        .and_then(|worker| worker.sandbox.pycache_prefix.as_deref());
+    let launched_vec =
+        launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot, prepared)?;
     let mut booting: HashMap<String, LaunchedWorker> = HashMap::with_capacity(expected_count);
     for lw in launched_vec {
         booting.insert(lw.worker_id.clone(), lw);
@@ -3635,7 +3659,16 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         t_start,
         run_cov_shard_dir,
     );
-    state.item_checks = item_checks
+    if !cfg.collect_only && cfg.maxfail.is_none() {
+        state
+            .shared_queue
+            .lock()
+            .await
+            .prepare_second_turns(lanes.len(), Arc::clone(&state.boot_notify));
+    }
+    state.trace_for_seed_only = cold_cache.trace_for_seed_only;
+    state.item_checks = cold_cache
+        .item_checks
         .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
         .map(|checks| Arc::new(Mutex::new(checks)));
     let initial_general_workers = lanes
@@ -4268,7 +4301,8 @@ async fn run_worker_loop(
     timeout_secs: u64,
     fast_path: bool,
     ndjson: bool,
-    trace: bool,
+    mut trace: bool,
+    trace_for_seed_only: bool,
     trace_granularity: String,
     trace_symbols: bool,
     reflect_symbol_lines: Option<Arc<crate::protocol::ReflectSymbolLinesMap>>,
@@ -4307,65 +4341,72 @@ async fn run_worker_loop(
         if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
             break;
         }
-        // Under streaming cold dispatch, if this worker has already run a unit and remaining units
-        // can be absorbed 1-to-1 by sibling workers that are already booting, yield so those fresh
-        // workers receive isolated units (avoiding unnecessary cross-directory conftest reuse when
-        // a 0.1ms unit finishes before sibling workers complete `Hello`).
-        if did_work && !boot_guard.active && worker.lane != ResourceLane::SerialExternal {
-            loop {
-                if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
-                    break;
-                }
-                let observed_booting = {
-                    let q = queue.lock().await;
-                    if q.has_serial_external() {
-                        0
-                    } else {
-                        let rem = q.remaining();
-                        let booting = booting_general.load(Ordering::Acquire);
-                        if rem > 0 && booting > 0 && rem <= booting {
-                            booting
-                        } else {
-                            0
-                        }
-                    }
-                };
-                if observed_booting == 0 {
-                    break;
-                }
-                let boot_fut = boot_notify.notified();
-                let mf_fut = maxfail_notify.notified();
-                tokio::pin!(boot_fut);
-                tokio::pin!(mf_fut);
-                boot_fut.as_mut().enable();
-                mf_fut.as_mut().enable();
-                if abort_flag.load(Ordering::Acquire)
-                    || maxfail_reached(&failure_count, maxfail)
-                    || booting_general.load(Ordering::Acquire) != observed_booting
-                {
-                    break;
-                }
-                tokio::select! {
-                    () = boot_fut => {}
-                    () = mf_fut => {}
-                }
-            }
-        }
-        let pop_decision = {
+        // Check the reservations and pop under the same lock. Otherwise
+        // two workers can both see a single surplus unit and take two.
+        let pop_decision = loop {
             let mut q = queue.lock().await;
             if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
-                PopDecision::Done
-            } else {
-                q.pop_for_worker(
-                    worker.slot_index,
-                    worker.lane,
-                    &worker.warm_files,
-                    &worker.loaded_subdir_conftests,
-                    worker.tainted_dynamic_plugin,
-                )
+                break PopDecision::Done;
             }
+            if did_work && worker.lane != ResourceLane::SerialExternal && !q.has_serial_external() {
+                let remaining = q.remaining();
+                let booting = booting_general.load(Ordering::Acquire);
+                let deadline = if stats.units_run >= 2 && remaining > booting {
+                    q.second_turn_deadline(booting, Instant::now())
+                } else {
+                    None
+                };
+                // Preserve one unit per still-booting peer for isolation.
+                // A second turn, where useful, is only a timed preference.
+                if (remaining > 0 && remaining <= booting) || deadline.is_some() {
+                    let boot_fut = boot_notify.notified();
+                    let mf_fut = maxfail_notify.notified();
+                    tokio::pin!(boot_fut);
+                    tokio::pin!(mf_fut);
+                    boot_fut.as_mut().enable();
+                    mf_fut.as_mut().enable();
+                    drop(q);
+                    if abort_flag.load(Ordering::Acquire)
+                        || maxfail_reached(&failure_count, maxfail)
+                        || booting_general.load(Ordering::Acquire) != booting
+                    {
+                        continue;
+                    }
+                    let timeout = async {
+                        match deadline {
+                            Some(t) => tokio::time::sleep_until(t.into()).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        () = boot_fut => {}
+                        () = mf_fut => {}
+                        () = timeout => {}
+                    }
+                    continue;
+                }
+            }
+            let decision = q.pop_for_worker(
+                worker.slot_index,
+                worker.lane,
+                &worker.warm_files,
+                &worker.loaded_subdir_conftests,
+                worker.tainted_dynamic_plugin,
+            );
+            if is_initial_boot && matches!(decision, PopDecision::Run(_)) {
+                q.record_cold_dispatch(
+                    worker.slot_index,
+                    !did_work,
+                    worker.boot_ms,
+                    Instant::now(),
+                );
+                if did_work && q.remaining() == 0 {
+                    boot_notify.notify_waiters();
+                }
+            }
+            boot_guard.release();
+            break decision;
         };
-        boot_guard.release();
         let (unit, shard_positions, check_package_scope) = match pop_decision {
             PopDecision::Run(u) => {
                 let q = queue.lock().await;
@@ -4405,6 +4446,20 @@ async fn run_worker_loop(
         did_work = true;
         let _busy_guard = progress.worker_busy_guard();
 
+        // The flags only transition to true. Once either is set the
+        // unified runner cannot store any results from this invocation.
+        // Finish every test and every hook. A requested trace, a possible
+        // cache hit or an impact run always retains full observation.
+        if trace
+            && trace_for_seed_only
+            && (dynamic_plugin_flag.load(Ordering::Acquire)
+                || session_finalization_flag
+                    .needs_results
+                    .load(Ordering::Acquire))
+        {
+            trace = false;
+            trace_backend_tracker.record(None);
+        }
         let changed_to_send = std::mem::take(&mut pending_changed_paths);
         for p in &changed_to_send {
             worker.warm_files.remove(p);
@@ -4457,7 +4512,8 @@ async fn run_worker_loop(
 
         let mut checks = match &item_checks {
             Some(pending)
-                if stats.restarts == 0
+                if trace
+                    && stats.restarts == 0
                     && !worker.tainted_dynamic_plugin
                     && worker.unverified_audit_callback == Some(false) =>
             {
@@ -4995,6 +5051,9 @@ async fn run_worker_loop(
 
             let requeued_count = requeued_nodeids + requeued_paths;
             if requeued_count == 0 {
+                // A failed worker cannot take its reserved unit while it
+                // respawns, even if no part of its own work needs retrying.
+                queue.lock().await.cancel_second_turns();
                 progress.on_unit_finished();
             }
 
@@ -5835,6 +5894,7 @@ pub fn empty_report(
         workers_requested,
         worker_limit_reason: worker_limit_reason.to_owned(),
         wall_ms,
+        daemon_queue_ms: None,
         discovery_ms,
         pool_ready_ms: 0,
         tia_parse_ms: 0,
@@ -6138,6 +6198,60 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_job_stops_grandchild_after_launcher_exit() {
+        let Ok(python) = std::env::var("PYRN_TEST_PYTHON") else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox = WorkerSandbox::create(tmp.path(), 0, "w0", None).unwrap();
+        let mut launcher = Command::new(python)
+            .args([
+                "-c",
+                concat!(
+                    "import subprocess, sys\n",
+                    "assert sys.stdin.buffer.read(1) == b'R'\n",
+                    "subprocess.Popen([sys.executable, '-c', ",
+                    "\"import time; print('A', flush=True); time.sleep(30)\"])\n"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let sandbox = sandbox.attach_worker(&launcher);
+        assert!(sandbox.worker_job.is_some());
+        let mut output = launcher.stdout.take().unwrap();
+        launcher
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"R")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert!(launcher.wait().await.unwrap().success());
+            let mut line = String::new();
+            BufReader::new(&mut output)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert_eq!(line.trim(), "A");
+        })
+        .await
+        .expect("launcher exit and grandchild readiness");
+        // A PID-based walk can no longer find grandchildren of a reaped launcher.
+        drop(sandbox);
+        let mut byte = [0];
+        let n = tokio::time::timeout(Duration::from_secs(5), output.read(&mut byte))
+            .await
+            .expect("grandchild still owns stdout after job close")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
     #[tokio::test]
     async fn cold_interrupt_watcher_kills_and_reaps_worker_and_grandchild_process_groups() {
         let Some(python) = std::env::var("PYRN_TEST_PYTHON")
@@ -6271,7 +6385,7 @@ mod tests {
             t0,
             t0,
             None,
-            None,
+            ColdCache::default(),
             Some(cancel),
         )
         .await;

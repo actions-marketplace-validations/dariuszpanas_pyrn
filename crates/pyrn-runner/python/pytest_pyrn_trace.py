@@ -16,12 +16,15 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import FunctionType, GetSetDescriptorType, MethodType
+from types import BuiltinFunctionType, FunctionType, GetSetDescriptorType, MethodType
 from typing import Any
 
 import pytest
 
 from pyrn_worker_calls import _DependencyCalls
+
+# Keep the real builtin and its stack depth even while a test patches sys.
+_getframe = getattr(sys, "_getframe", None)
 
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
@@ -283,12 +286,9 @@ def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
         str(root / ".venv"),
         str(root / ".pytest_cache"),
     ]
-    with contextlib.suppress(Exception):
-        candidates.append(tempfile.gettempdir())
-    for env_k in ("TMP", "TEMP", "TMPDIR", "PYTHONPYCACHEPREFIX"):
-        val = os.environ.get(env_k)
-        if val:
-            candidates.append(val)
+    pycache = os.environ.get("PYTHONPYCACHEPREFIX")
+    if pycache:
+        candidates.append(pycache)
     cov_file = os.environ.get("COVERAGE_FILE")
     if cov_file:
         candidates.append(os.path.dirname(os.path.abspath(cov_file)))
@@ -322,6 +322,17 @@ def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
                 "/System/Library",
             )
         )
+    return _normalized_prefixes(candidates)
+
+
+def _scratch_prefixes() -> tuple[str, ...]:
+    candidates = [os.environ.get(key, "") for key in ("TMP", "TEMP", "TMPDIR")]
+    with contextlib.suppress(Exception):
+        candidates.append(tempfile.gettempdir())
+    return _normalized_prefixes(candidates)
+
+
+def _normalized_prefixes(candidates: list[str]) -> tuple[str, ...]:
     prefixes: set[str] = set()
     for cand in candidates:
         if not cand:
@@ -408,7 +419,7 @@ def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
     if not isinstance(host, str) or host not in _LOOPBACK_HOSTS:
         return False
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     if frame is None:
@@ -431,7 +442,7 @@ _CTYPES_INIT_SUFFIX = os.sep + "ctypes" + os.sep + "__init__.py"
 def _is_stdlib_ctypes_init() -> bool:
     """Return True iff a `ctypes.dlopen` / `ctypes.dlsym` audit event originates from CPython stdlib `ctypes/__init__.py` module initialization."""
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     depth = 0
@@ -478,7 +489,7 @@ def _repo_caller_rel(
 ) -> str | None:
     """Find the checkout caller or shared import that owns a trace event."""
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return None
     rr_str = real_root_str or root_str
@@ -543,7 +554,7 @@ def _repo_caller_rel(
 
 def _is_internal_environ_snapshot_frame() -> bool:
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     depth = 0
@@ -716,6 +727,8 @@ def _record_audit_taint(
             tracer.raw_root_str,
             tracer.raw_root_lower,
         )
+        if caller_rel is None and tracer._calls.plugin_input():
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             col_cap.taint_reasons.add(reason)
             tracer.record_import_taint(caller_rel, reason)
@@ -768,6 +781,9 @@ def _record_audit_asset_path(
             tracer.raw_root_str,
             tracer.raw_root_lower,
         )
+        plugin_read = caller_rel is None and tracer._calls.plugin_input()
+        if plugin_read:
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             rel, is_symlink = _normalize_trace_repo_rel(
                 path_arg,
@@ -790,7 +806,7 @@ def _record_audit_asset_path(
                 path_arg,
                 tracer.root_str,
                 tracer.root_lower,
-                tracer.benign_external_prefixes,
+                tracer.plugin_prefixes if plugin_read else tracer.benign_external_prefixes,
                 tracer.non_benign_venv_src_prefixes,
             ):
                 col_cap.taint_reasons.add("dynamic:external_file_read")
@@ -836,6 +852,9 @@ def _record_audit_dir_path(
             tracer.raw_root_str,
             tracer.raw_root_lower,
         )
+        plugin_read = caller_rel is None and tracer._calls.plugin_input()
+        if plugin_read:
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             rel, is_symlink = _normalize_trace_repo_rel(
                 path_arg,
@@ -857,7 +876,7 @@ def _record_audit_dir_path(
                 path_arg,
                 tracer.root_str,
                 tracer.root_lower,
-                tracer.benign_external_prefixes,
+                tracer.plugin_prefixes if plugin_read else tracer.benign_external_prefixes,
                 tracer.non_benign_venv_src_prefixes,
             ):
                 col_cap.taint_reasons.add("dynamic:external_file_read")
@@ -966,6 +985,9 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     tracer.raw_root_str,
                     tracer.raw_root_lower,
                 )
+                plugin_read = caller_rel is None and tracer._calls.plugin_input()
+                if plugin_read:
+                    caller_rel = _EXTERNAL_IMPORT
                 if caller_rel is not None:
                     rel, is_symlink = _normalize_trace_repo_rel(
                         path_arg,
@@ -987,7 +1009,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         path_arg,
                         tracer.root_str,
                         tracer.root_lower,
-                        tracer.benign_external_prefixes,
+                        tracer.plugin_prefixes if plugin_read else tracer.benign_external_prefixes,
                         tracer.non_benign_venv_src_prefixes,
                     ):
                         col_cap.taint_reasons.add("dynamic:external_file_read")
@@ -1161,6 +1183,8 @@ def _install_environ_read_proxy() -> None:
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
             )
+            if caller_rel is None and tracer._calls.plugin_input():
+                caller_rel = _EXTERNAL_IMPORT
             if caller_rel is not None:
                 col_cap.taint_reasons.add(reason)
                 tracer.record_import_taint(caller_rel, reason)
@@ -1186,6 +1210,8 @@ def _install_environ_read_proxy() -> None:
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
             )
+            if caller_rel is None and tracer._calls.plugin_input():
+                caller_rel = _EXTERNAL_IMPORT
             if caller_rel is not None:
                 col_cap.env_vars_read.add(norm_key)
                 tracer.record_import_env(caller_rel, norm_key)
@@ -1200,6 +1226,8 @@ def _install_environ_read_proxy() -> None:
             return orig(self, key)
 
         norm_key, non_utf8_taint = _decode_environ_trace_key(key)
+        if norm_key in ("COLUMNS", "LINES") and tracer._calls.terminal_progress_read():
+            return orig(self, key)
         try:
             val = orig(self, key)
         except KeyError:
@@ -1314,7 +1342,10 @@ class _PyrnTracer:
             raw_root_s = raw_root_s + os.sep
         self.raw_root_str = raw_root_s
         self.raw_root_lower = raw_root_s.lower()
-        self.benign_external_prefixes = _build_benign_external_prefixes(self.root)
+        # Standalone pytest lacks PyRN's isolated worker temp directory.
+        # A plugin can read persistent settings under the system temp root.
+        self.plugin_prefixes = _build_benign_external_prefixes(self.root)
+        self.benign_external_prefixes = self.plugin_prefixes + _scratch_prefixes()
         self.non_benign_venv_src_prefixes = _build_non_benign_venv_src_prefixes(self.root)
         self.out_path = out_path
         self.granularity = granularity
@@ -1377,6 +1408,17 @@ class _PyrnTracer:
 
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
+
+    def _is_shared_input(self, field: str, value: str) -> bool:
+        if field == "env_vars_read":
+            captures = self._import_env_by_file
+        elif field == "read_assets":
+            captures = self._import_assets_by_file
+        elif field == "listed_dirs":
+            captures = self._import_dirs_by_file
+        else:
+            captures = self._import_taints_by_file
+        return value in captures.get(_EXTERNAL_IMPORT, ())
 
     def _dependency_owner(self, callers):
         return _repo_caller_rel(
@@ -1623,6 +1665,9 @@ class _PyrnTracer:
         self.check_preimported_repo_modules(extra_plugins)
         _ACTIVE_TRACER = self
 
+        if type(_getframe) is not BuiltinFunctionType:
+            self.backend = self._format_backend()
+            return
         mon = sys.monitoring
         claimed: list[int] = []
         for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
@@ -1636,6 +1681,8 @@ class _PyrnTracer:
                 continue
         if claimed:
             mon.register_callback(claimed[0], mon.events.CALL, self._calls.on_call)
+            mon.register_callback(claimed[0], mon.events.PY_RETURN, self._calls.replay_body)
+            mon.register_callback(claimed[0], mon.events.PY_RESUME, self._calls.replay_body)
         if len(claimed) == 2:
             self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
             mon.register_callback(
@@ -1848,7 +1895,7 @@ class _PyrnTracer:
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
-        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+        if self._calls.observe_start(code, _getframe(1), rel is None):
             return None
         if rel is not None:
             cid = id(code)
@@ -1895,7 +1942,7 @@ class _PyrnTracer:
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
-        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+        if self._calls.observe_start(code, _getframe(1), rel is None):
             return None
         if rel is not None:
             cap = self.active

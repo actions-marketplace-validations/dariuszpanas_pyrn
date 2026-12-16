@@ -3,9 +3,16 @@
 import os
 import sys
 import weakref
-from functools import partial
+from functools import lru_cache, partial
+from inspect import (
+    CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR, CO_OPTIMIZED, CO_VARARGS, CO_VARKEYWORDS,
+)
+from operator import methodcaller
 from pathlib import Path
 from types import BuiltinFunctionType, FunctionType, MethodDescriptorType, MethodType, ModuleType
+
+# Capture once. The tracer skips monitoring if frame access is unavailable.
+_getframe = getattr(sys, "_getframe", None)
 
 # os.stat and related metadata probes have no Python audit event. Match the
 # real functions by identity, including C implementations of os.path on Windows.
@@ -48,6 +55,100 @@ _NATIVE_CALLABLES = frozenset(
     probe for probe in _METADATA_PROBES if type(probe) is BuiltinFunctionType
 )
 _LIMIT = 4096
+_LRU_TYPE = type(lru_cache(len))
+_HIDDEN_CALLBACK = object()
+_KEY_CONSUMERS = frozenset(("sorted", "sort", "min", "max"))
+_SUSPENDS = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR
+
+
+_SIMPLE_BUILTINS = {
+    fn.__name__: fn for fn in (
+        abs, all, any, bool, enumerate, float, int, len, list, max, min, range,
+        reversed, round, sorted, sum, tuple, zip,
+    )
+}
+_LOOP_NAMES = frozenset(("range", "enumerate", "zip", "reversed", "append"))
+
+
+def _scalar(value):
+    kind = type(value)
+    return (value is None or kind is bool or kind is int or kind is float
+            or kind is str or kind is bytes)
+
+
+def _simple_body(code):
+    # Exclude nested code objects and suspended bodies. A resumed frame
+    # could see different targets without passing PY_START again.
+    return (code.co_flags & CO_OPTIMIZED
+            and not code.co_flags & _SUSPENDS
+            and not code.co_freevars and not code.co_cellvars
+            and len(code.co_consts) <= 32 and all(map(_scalar, code.co_consts)))
+
+
+def _entry_arguments(code, frame):
+    # Only at PY_START, before any user statement in an optimized function.
+    # In CPython 3.12 f_locals is a snapshot that otherwise holds strong
+    # references even after "del". Release only the parameters we copied.
+    # 3.13+ exposes a live proxy that must never be modified.
+    flags = code.co_flags
+    count = (code.co_argcount + code.co_kwonlyargcount
+             + bool(flags & CO_VARARGS) + bool(flags & CO_VARKEYWORDS))
+    if not count:
+        return ()
+    names = code.co_varnames[:count]
+    local = frame.f_locals
+    values = tuple(local.get(name) for name in names)
+    if (sys.version_info < (3, 13) and sys.implementation.name == "cpython"
+            and type(local) is dict and frame.f_trace is None):
+        for name in names:
+            local.pop(name, None)
+    return values
+
+
+def _callback_argument(code, frame):
+    values = _entry_arguments(code, frame)
+    if any(map(_probe, values)):
+        return True
+    if code.co_flags & CO_VARKEYWORDS:
+        kwargs = values[-1]
+        if type(kwargs) is dict and any(map(_probe, kwargs.values())):
+            return True
+        values = values[:-1]
+    if code.co_flags & CO_VARARGS:
+        args = values[-1]
+        return type(args) is tuple and any(map(_probe, args))
+    return False
+
+
+def _forwards_key(code):
+    # Keyword callbacks passed to native functions have no CALL of their
+    # own. Keep entry observation for explicit keywords only. Merely
+    # accepting **kwargs is common in e.g. model constructors.
+    return (code.co_flags & CO_OPTIMIZED
+            and any(type(c) is tuple and "key" in c for c in code.co_consts))
+
+
+def _simple_dependency(code, frame):
+    # Pure helpers often spend most of their time looping over scalars.
+    # Check the entire set of available inputs at each entry. A first safe
+    # CALL never establishes the target of any subsequent call at that site.
+    names = code.co_names
+    if (len(names) > 24 or _LOOP_NAMES.isdisjoint(names) or type(frame.f_builtins) is not dict
+            or type(frame.f_globals) is not dict
+            or not _simple_body(code) or not all(map(_scalar, _entry_arguments(code, frame)))):
+        return False
+    for name in names:
+        value = dict.get(frame.f_globals, name, dict.get(frame.f_builtins, name))
+        if name == "append" and value is None:
+            # The only containers in scope are constructed by this body.
+            continue
+        if name in _SIMPLE_BUILTINS and value is _SIMPLE_BUILTINS[name]:
+            continue
+        if (type(value) is not FunctionType
+                or value.__defaults__ is not None or value.__kwdefaults__ is not None
+                or value.__code__.co_names or not _simple_body(value.__code__)):
+            return False
+    return True
 
 
 def _native_probe_reference(frame):
@@ -86,10 +187,21 @@ def _probe(value):
     return (kind is BuiltinFunctionType or kind is FunctionType) and id(value) in _METADATA_CALL_IDS
 
 
+def _call_target(target):
+    if type(target) is partial:
+        target = target.func
+    if type(target) is MethodType:
+        target = target.__func__
+    return target.__code__ if type(target) is FunctionType else target
+
+
 def _project_needs_calls(code, frame):
     # Only a hint for early arming. If an unexpected helper reads an input,
     # remember() below keeps the input shared and turns on further observations.
-    if len(code.co_names) > 512:
+    # A native consumer may be the first call to a wrapped project helper.
+    # Its key may be a parameter or unpacked mapping, absent from globals.
+    if (len(code.co_names) > 512 or _forwards_key(code)
+            or code.co_flags & CO_VARKEYWORDS and not _KEY_CONSUMERS.isdisjoint(code.co_names)):
         return True
     namespace = frame.f_globals
     for name in code.co_names:
@@ -159,17 +271,29 @@ class _DependencyCalls:
         self.armed = weakref.WeakValueDictionary()
         self.dependencies = weakref.WeakValueDictionary()
         self.getters = weakref.WeakValueDictionary()
+        self.forwarders = weakref.WeakValueDictionary()
         self.deferred = weakref.WeakValueDictionary()
         self.pending = {}
         self.pending_names = set()
         self.factories = {}
         self.overflow = False
         self.retained = {}
+        self.needs_dispatch = False
+        self.last_return = None
+        self.wrapper_inputs = set()
+        self.hidden_inputs = set()
         self.size = 0
         self.requires_restart = False
 
     def observe_start(self, code, frame, dependency) -> bool:
         """True if this entry must stay observable on subsequent calls."""
+        self.last_return = None
+        if id(code) in self.forwarders:
+            if _callback_argument(code, frame):
+                self._metadata()
+            if id(code) in self.getters:
+                self._replay(code)
+            return True
         if id(code) in self.getters:
             self._replay(code)
             return True
@@ -190,20 +314,28 @@ class _DependencyCalls:
                 "_pytest", "pytest", "iniconfig", "pluggy",
             }:
                 return False
-        if not dependency and not self.retained and not _project_needs_calls(code, frame):
+        if not dependency and not self.needs_dispatch and not _project_needs_calls(code, frame):
             self.deferred[id(code)] = code
             return False
+        if dependency:
+            self.dependencies[id(code)] = code
+            if _simple_dependency(code, frame):
+                # Stay observable: rebinding even one helper, or receiving a
+                # callback instead of a scalar, must arm this same invocation.
+                return True
         mon = sys.monitoring
         mon.set_local_events(self.tracer.tool_id, code, mon.events.CALL)
         self.armed[id(code)] = code
-        if dependency:
-            self.dependencies[id(code)] = code
-            if _plain_property(frame):
-                # Attribute reads do not emit CALL. Keep the entry point of
-                # a plain Python getter observable for manual cache hits.
-                self.getters[id(code)] = code
-                return True
-        return False
+        if dependency and _forwards_key(code):
+            self.forwarders[id(code)] = code
+            if _callback_argument(code, frame):
+                self._metadata()
+        if dependency and _plain_property(frame):
+            # Attribute reads do not emit CALL. Keep the entry point of
+            # a plain Python getter observable for manual cache hits.
+            self.getters[id(code)] = code
+            return True
+        return id(code) in self.forwarders
 
     def close(self, slot):
         mon = sys.monitoring
@@ -212,23 +344,43 @@ class _DependencyCalls:
         self.armed.clear()
         self.dependencies.clear()
         self.getters.clear()
+        self.forwarders.clear()
         self.deferred.clear()
         self.reset_pending()
         mon.register_callback(slot, mon.events.CALL, None)
+        mon.register_callback(slot, mon.events.PY_RETURN, None)
+        mon.register_callback(slot, mon.events.PY_RESUME, None)
 
     def reset_pending(self):
+        self.last_return = None
         self.pending.clear()
         self.pending_names.clear()
         self.factories.clear()
         self.overflow = False
 
     def remember(self, field, value):
+        self.last_return = None
+        # A hot constructor can replay the same input thousands of times.
+        # Once the import capture already supplies it to every consumer,
+        # rewalking the stack cannot add evidence for another wrapper.
+        # Keep checking temporary environment values and arming deferred
+        # callers. The caller still records each test and fixture observation.
+        if (self.retained and not self.deferred
+                and (self.requires_restart or field == "env_vars_read")
+                and self.tracer._is_shared_input(field, value)):
+            if (not self.requires_restart and self.temporary_env is not None
+                    and self.temporary_env(value)):
+                self.requires_restart = True
+            return False
         callers = []
+        bodies = []
         owner = self.tracer._dependency_owner(callers)
-        if callers and callers[-1][1] is None:
-            # The read occurred inside project code. Walk back through local
-            # callbacks until reaching an external helper or native wrapper.
-            reader = frame = callers.pop()[0]
+        if callers:
+            # A project helper may cache an input from its own body or from
+            # another helper. Keep ordinary test entry points out of this set.
+            reader = frame = callers[-1][0]
+            if callers[-1][1] is None:
+                callers.pop()
             helper = None
             while frame is not None:
                 if _descriptor_read(frame, self.getters):
@@ -237,7 +389,17 @@ class _DependencyCalls:
                 key = id(frame.f_code)
                 if key not in self.armed and key not in self.deferred:
                     break
-                if helper is not None or (
+                parent = frame.f_back
+                if (frame.f_code.co_flags & _SUSPENDS or parent is not None and (
+                        id(parent.f_code) in self.armed or id(parent.f_code) in self.deferred)):
+                    bodies.append(frame.f_code)
+                # An unpacked mapping can hide a cache wrapper even in a
+                # deferred project loop. Share only on an actual read via
+                # this unresolved caller. Ordinary scalar min/max loops
+                # need no extra monitoring.
+                opaque = (frame is not reader and key in self.deferred
+                          and not _KEY_CONSUMERS.isdisjoint(frame.f_code.co_names))
+                if helper is not None or opaque or (
                     frame is not reader and self.pending
                     and (frame.f_code.co_qualname, id(frame)) in self.pending
                 ):
@@ -247,7 +409,7 @@ class _DependencyCalls:
                 if key in self.dependencies:
                     helper = frame
                 frame = frame.f_back
-            if not callers:
+            if not callers and not bodies:
                 return False
         elif owner is None:
             return False
@@ -257,7 +419,11 @@ class _DependencyCalls:
             self.requires_restart = True
         if owner == "<external import>" or self.overflow:
             return True
-        if self.deferred:
+        # A local helper's return/resume is independently observable. Don't
+        # turn on CALL in unrelated project loops solely for those reads.
+        if callers:
+            self.needs_dispatch = True
+        if callers and self.deferred:
             if any(id(frame.f_code) in self.deferred for frame, _ in callers):
                 # Dispatch changed after the initial namespace check. The
                 # wrapper cannot be identified retrospectively.
@@ -269,7 +435,16 @@ class _DependencyCalls:
                 mon.set_local_events(self.tracer.tool_id, code, mon.events.CALL)
                 self.armed[key] = code
             self.deferred.clear()
+        for code in bodies:
+            if not self._retain_body(code, field, value):
+                return True
         for frame, helper in callers:
+            if helper is not None and id(helper.f_code) in self.dependencies and (
+                id(helper.f_code) not in self.armed
+            ):
+                # A dependency thought to be self-contained reached a real
+                # input. We cannot reconstruct any skipped native dispatch.
+                return True
             if _descriptor_read(frame, self.getters) or (
                 helper is not None and _descriptor_read(helper, self.getters)
             ):
@@ -280,7 +455,7 @@ class _DependencyCalls:
                 continue
             # The invoked Python body is available from the stack on an
             # actual read. Native wrappers can bypass that body on a hit.
-            if helper is not None and id(helper.f_code) in self.armed and not self._retain(
+            if helper is not None and id(helper.f_code) in self.armed and not self._retain_body(
                 helper.f_code, field, value
             ):
                 return True
@@ -293,23 +468,133 @@ class _DependencyCalls:
             if self.pending:
                 ref = self.pending.get((name, id(frame)), False)
                 if ref is not False:
+                    if ref is _HIDDEN_CALLBACK:
+                        # The first miss itself may have gone through a
+                        # hidden wrapper. Later direct hits must inherit it.
+                        if len(self.hidden_inputs) >= _LIMIT:
+                            return True
+                        self.hidden_inputs.add((field, value))
+                        continue
                     target = ref() if ref is not None else None
                     if target is None or not self._retain(target, field, value):
                         return True
         return False
 
+    def _retain_body(self, code, field, value):
+        # A callback invoked from C can hit a Python dict/closure cache
+        # without an observable CALL. A suspended generator can keep a
+        # value across yields without ever entering its body again.
+        entry = self.retained.get(id(code))
+        if not self._retain(code, field, value):
+            return False
+        if entry is None or entry[0]() is not code:
+            self.deferred.pop(id(code), None)
+            self.armed[id(code)] = code
+            mon = sys.monitoring
+            event = mon.events.PY_RESUME if code.co_flags & _SUSPENDS else mon.events.PY_RETURN
+            mon.set_local_events(self.tracer.tool_id, code, mon.events.CALL | event)
+        return True
+
+    def replay_body(self, code, offset, value=None):
+        # sorted() can invoke a Python key for every element. Replaying an
+        # unchanged body again adds nothing until a call, read or new capture
+        # changes its context. Keep resumes observable even in a tight loop.
+        key = id(code)
+        if key == self.last_return:
+            return
+        if self.tracer.active is not None or self.tracer.collect_cap is not None:
+            self._replay(code)
+            if not code.co_flags & _SUSPENDS:
+                self.last_return = key
+
     def _retain(self, target, field, value):
         if self.size >= _LIMIT:
             return False
+        target = _call_target(target)
+        if type(target) is _LRU_TYPE:
+            self.wrapper_inputs.add((field, value))
         key = id(target)
         entry = self.retained.get(key)
         if entry is None or entry[0]() is not target:
-            entry = self.retained[key] = (weakref.ref(target), set())
+            try:
+                entry = self.retained[key] = (weakref.ref(target), set())
+            except TypeError:
+                # An exact partial may hold a non-weak-referenceable target.
+                return False
         inputs = entry[1]
         before = len(inputs)
         inputs.add((field, value))
         self.size += len(inputs) - before
         return True
+
+    @staticmethod
+    def terminal_progress_read():
+        # Only the stock progress hook, reached directly through Pluggy. An
+        # application or plugin calling shutil.get_terminal_size() still
+        # observes both dimensions, even while pytest is printing a report.
+        if _getframe is None:
+            return False
+        frame = _getframe(2)
+        for module, name in (
+            ("shutil", "get_terminal_size"),
+            ("_pytest._io.terminalwriter", "get_terminal_width"),
+            ("_pytest._io.terminalwriter", "fullwidth"),
+        ):
+            source = sys.modules.get(module)
+            if (frame is None or type(source) is not ModuleType
+                    or frame.f_globals is not vars(source) or frame.f_code.co_name != name):
+                return False
+            frame = frame.f_back
+        terminal = sys.modules.get("_pytest.terminal")
+        if type(terminal) is not ModuleType:
+            return False
+        # Normal output pads the preceding file, verbose output pads each
+        # result. Skip reasons also read fullwidth directly in logreport.
+        while frame is not None and frame.f_globals is vars(terminal):
+            name = frame.f_code.co_name
+            frame = frame.f_back
+            if name in ("pytest_runtest_logstart", "pytest_runtest_logreport"):
+                break
+            if name not in ("_write_progress_information_filling_space", "write_fspath_result"):
+                return False
+        else:
+            return False
+        if frame is None or frame.f_code.co_name != "_multicall":
+            return False
+        name = frame.f_globals.get("__name__")
+        return type(name) is str and name in ("pluggy._callers", "pluggy._execution")
+
+    def plugin_input(self):
+        # An installed plugin may have no checkout caller. Distinguish the
+        # actual hook above Pluggy's dispatch from pytest's own startup work,
+        # and module-level reads while loading a named or pytest11 plugin.
+        if _getframe is None:
+            return False
+        frame = _getframe(2)
+        external = importing = False
+        while frame is not None:
+            name = frame.f_globals.get("__name__")
+            module = name if type(name) is str else ""
+            code = frame.f_code.co_name
+            # A plugin importing another module is not itself reading the
+            # loader's source or directory. Once that module's body runs,
+            # its own reads must still be attributed to the importing plugin.
+            if (not importing and code in ("_find_spec", "_load_unlocked")
+                    and module in ("importlib._bootstrap", "_frozen_importlib")):
+                return False
+            if code == "_multicall" and module in ("pluggy._callers", "pluggy._execution"):
+                return external
+            if ((code == "import_plugin" and module == "_pytest.config")
+                    or (code == "load_setuptools_entrypoints" and module == "pluggy._manager")):
+                return importing
+            package = module.partition(".")[0]
+            external = (id(frame.f_globals) not in self.excluded_globals
+                        and package not in {"pytest", "_pytest", "pluggy"}
+                        and package not in sys.stdlib_module_names)
+            if external and code == "<module>":
+                importing = True
+            frame = frame.f_back
+        return False
 
     def _apply(self, field, value):
         tracer = self.tracer
@@ -342,6 +627,7 @@ class _DependencyCalls:
             self._apply("taint_reasons", "dynamic:external_file_read")
 
     def on_call(self, code, offset, function, first_arg):
+        self.last_return = None
         tracer = self.tracer
         if tracer.active is None and tracer.collect_cap is None:
             return
@@ -352,22 +638,44 @@ class _DependencyCalls:
         ordinary = kind is FunctionType
         metadata = False
         factory = False
+        hidden = False
         if kind is BuiltinFunctionType:
             module = function.__module__
             ordinary = type(module) is str and module.partition(".")[0] in sys.stdlib_module_names
+            # min(items, **options) has neither an explicit keyword tuple
+            # nor necessarily a **kwargs parameter in its caller.
+            hidden = (function is sorted or function is min or function is max
+                      or function.__name__ == "sort")
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
-                and id(code) in self.dependencies and _native_probe_reference(sys._getframe(1))
+                and id(code) in self.dependencies and (
+                    # An unpacked keyword mapping can forward a hidden key
+                    # callback. Check the actual consumer without inspecting
+                    # locals in a running frame or retaining its contents.
+                    (code.co_flags & CO_VARKEYWORDS
+                     and (function is min or function is max or function is sorted
+                          or function.__name__ == "sort"))
+                    or _native_probe_reference(_getframe(1))
+                )
             ):
                 metadata = True
         elif kind is MethodDescriptorType:
             owner = function.__objclass__
             ordinary = owner is list or owner is dict or owner is str or owner is set
             factory = not ordinary
+            hidden = function is list.sort
+            if hidden and id(code) in self.dependencies:
+                metadata = code.co_flags & CO_VARKEYWORDS or _native_probe_reference(_getframe(1))
         elif kind is type or issubclass(kind, type):
             factory = True
         elif kind is partial:
             metadata = _probe(function)
+            target = function.func
+            hidden = (target is sorted or target is min or target is max or target is list.sort
+                      or type(target) is methodcaller
+                      or type(target) is BuiltinFunctionType and target.__name__ == "sort")
+        elif kind is methodcaller:
+            hidden = True
 
         if factory and not self.overflow:
             # Constructors and native method descriptors can be called in
@@ -386,37 +694,43 @@ class _DependencyCalls:
                     self.factories[name] = weakref.ref(function)
                 except TypeError:
                     self.factories[name] = None
-        if ordinary or factory:
+        if (ordinary or factory) and not hidden:
             # Do not fetch a frame for ordinary calls unless this body
             # previously invoked an opaque wrapper in the same capture.
             if self.pending and code.co_qualname in self.pending_names:
-                self.pending.pop((code.co_qualname, id(sys._getframe(1))), None)
+                self.pending.pop((code.co_qualname, id(_getframe(1))), None)
         elif not self.overflow:
             # A native wrapper can return a previous value without entering
             # Python. Only these calls need to record the delegating frame.
-            frame_id = (code.co_qualname, id(sys._getframe(1)))
+            frame_id = (code.co_qualname, id(_getframe(1)))
             if len(self.pending) >= _LIMIT or len(self.pending_names) >= _LIMIT:
                 self.overflow = True
             else:
                 self.pending_names.add(code.co_qualname)
                 try:
-                    self.pending[frame_id] = weakref.ref(function)
+                    self.pending[frame_id] = _HIDDEN_CALLBACK if hidden else weakref.ref(function)
                 except TypeError:
                     self.pending[frame_id] = None
 
         if metadata or (callable(first_arg) and _probe(first_arg)):
             self._metadata()
         if self.retained:
+            if hidden:
+                # Native keyword callbacks and methodcaller can hit an LRU
+                # wrapper with neither CALL nor a Python frame. Only these
+                # dispatches need the union of possible wrapper inputs.
+                for field, value in self.wrapper_inputs | self.hidden_inputs:
+                    self._apply(field, value)
             if not ordinary or kind is FunctionType:
                 self._replay(function)
             if callable(first_arg):
                 self._replay(first_arg)
 
     def _replay(self, target):
-        if type(target) is MethodType:
-            target = target.__func__
-        if type(target) is FunctionType:
-            target = target.__code__
+        target = _call_target(target)
+        if type(target) is _LRU_TYPE:
+            for field, value in tuple(self.hidden_inputs):
+                self._apply(field, value)
         entry = self.retained.get(id(target))
         if entry is not None and entry[0]() is target:
             for field, value in tuple(entry[1]):
