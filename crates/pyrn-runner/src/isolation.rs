@@ -31,7 +31,6 @@ const STRIPPED_ENV_KEYS: &[&str] = &[
     "PYTEST_XDIST_WORKER",
     "PYTEST_XDIST_WORKER_COUNT",
     "PYTEST_XDIST_TESTRUNUID",
-    "PYTHONDONTWRITEBYTECODE",
     "COVERAGE_FILE",
     "COVERAGE_CORE",
     "COV_CORE_SOURCE",
@@ -446,11 +445,49 @@ def _pyrn_boot():
     _cfs.__wrapped__ = _orig
     _ibe.cache_from_source = _cfs
     import _imp, marshal as _marshal, stat as _stat
+    _hash_key = int.from_bytes(_magic, "little")
+    # A mirrored path survives replacement of a site-packages directory (or
+    # retargeting of a junction). Its timestamp and size cannot establish that
+    # it still belongs to this source. Use importlib's checked-hash format for
+    # these writes, using the exact bytes passed to the compiler. Preserve the
+    # native get_data -> get_code -> exec_module stack used for import evidence.
+    _loader = _ibe.SourceFileLoader
+    _get_code = _loader.get_code
+    _cache_bytecode = _loader._cache_bytecode
+    # Reinitializing the bootstrap must not put an earlier wrapper between
+    # get_code and the source check, even when the mirror prefix changes.
+    _cache_bytecode = getattr(_cache_bytecode, "_pyrn_cache_original", _cache_bytecode)
+    _getframe = getattr(sys, "_getframe", None)
+    _mirror = os.path.normcase(os.path.abspath(_prefix)) + os.sep
+    _site_dirs = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
+    def _site_cache_bytecode(self, source_path, bytecode_path, data):
+        if type(self) is _loader and os.path.normcase(bytecode_path).startswith(_mirror):
+            path = os.path.normcase(source_path)
+            if _site_dirs[0] in path or _site_dirs[1] in path:
+                # A new open here could hash different bytes after a concurrent
+                # edit. If CPython no longer exposes the input, skip this write.
+                try:
+                    frame = _getframe(1)
+                    if frame.f_code is not _get_code.__code__:
+                        return
+                    inputs = frame.f_locals
+                    source = inputs.get("source_bytes")
+                    if (inputs.get("self") is not self or inputs.get("data") is not data
+                            or type(source) is not bytes):
+                        return
+                    digest = _imp.source_hash(_hash_key, source)
+                except Exception:
+                    return
+                data = _magic + (3).to_bytes(4, "little") + digest + data[16:]
+        return _cache_bytecode(self, source_path, bytecode_path, data)
+    if _get_code is _ibe.SourceLoader.get_code:
+        _site_cache_bytecode._pyrn_cache_original = _cache_bytecode
+        _site_cache_bytecode.__wrapped__ = _cache_bytecode
+        _loader._cache_bytecode = _site_cache_bytecode
     _abs_script = os.path.abspath(_script)
     _st_src = os.stat(_abs_script)
     with open(_abs_script, "rb") as _f:
         _src = _f.read()
-    _hash_key = int.from_bytes(_magic, "little")
     _hdr_expected = (
         _magic
         + int(_st_src.st_size).to_bytes(8, "little")
@@ -1427,7 +1464,15 @@ fn evaluate_external_pyc_candidate(
     if prev_safe.get(&rel) == Some(&stamp) {
         return PycPruneOutcome::Safe(rel, stamp);
     }
-    let racy_secs = if !in_repo_skipped && is_installed_env_mirror_rel(&rel) {
+    // Mirrored installed packages can be replaced at a stable lexical path
+    // with the very same size and mtime. Only checked hashes survive a sweep.
+    // This also covers timestamp caches written before the worker bootstrap
+    // (e.g. sitecustomize) and by older workers or custom import hooks.
+    let racy_secs = if rel.split('/').any(|part| {
+        part.eq_ignore_ascii_case("site-packages") || part.eq_ignore_ascii_case("dist-packages")
+    }) {
+        u32::MAX
+    } else if !in_repo_skipped && is_installed_env_mirror_rel(&rel) {
         PYCACHE_EXT_RACY_SECS
     } else {
         PYCACHE_LOCAL_RACY_SECS
@@ -1481,7 +1526,7 @@ fn collect_external_pyc_candidate(
 /// such as `.venv`, `venv`, `site-packages`, and symlinked directories) inside `pycache_prefix`
 /// while leaving manifest-tracked repository `.pyc` files warm.
 ///
-/// Verified non-racy `.pyc` files are recorded in `.pyrn-manifests/ext_safe_v1.json` so subsequent
+/// Verified non-racy `.pyc` files are recorded in `.pyrn-manifests/ext_safe_v2.json` so subsequent
 /// warm runs skip header reads in O(files) stat-only time. Cold header inspection runs in parallel
 /// via `rayon` once at least 16 unique candidate `.pyc` files are present.
 fn prune_racy_external_pycs(
@@ -1492,7 +1537,7 @@ fn prune_racy_external_pycs(
     use rayon::prelude::*;
 
     let manifest_dir = pycache_prefix.join(".pyrn-manifests");
-    let safe_path = manifest_dir.join("ext_safe_v1.json");
+    let safe_path = manifest_dir.join("ext_safe_v2.json");
     let prev_safe: BTreeMap<String, (u64, u32)> = fs::read_to_string(&safe_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -1579,7 +1624,7 @@ fn prune_racy_external_pycs(
         let mut rnd = [0u8; 4];
         let _ = getrandom::fill(&mut rnd);
         let tmp = manifest_dir.join(format!(
-            "ext_safe_v1.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
+            "ext_safe_v2.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
             std::process::id(),
             rnd[0],
             rnd[1],
@@ -2308,15 +2353,16 @@ impl CacheLayout {
                 write_private_file_atomic(&worker_script, EMBEDDED_WORKER_PY.as_bytes());
             // A simultaneous publisher can install the exact script even if this
             // write failed. Every caller still verifies the published path.
-            verify_worker_script_file(&worker_script, &worker_digest).with_context(|| {
-                match publication {
-                    Ok(()) => format!("verify published worker script {}", worker_script.display()),
-                    Err(error) => format!(
-                        "materialize worker script {}: {error:#}",
-                        worker_script.display()
-                    ),
-                }
-            })?;
+            if let Err(error) = verify_worker_script_file(&worker_script, &worker_digest) {
+                // A missing file after a failed write must not hide the
+                // permission error needed for a temporary cold runtime.
+                publication.with_context(|| {
+                    format!("materialize worker script {}", worker_script.display())
+                })?;
+                return Err(error).with_context(|| {
+                    format!("verify published worker script {}", worker_script.display())
+                });
+            }
         }
 
         // SQLite template remains strictly keyed by `migrations_hash` so schema edits
@@ -2957,8 +3003,13 @@ def _main():
                     reported = directory or cov.get_option("html:directory") or os.path.join(req["project_root"], "htmlcov")
                     generated_reports.append(f"html -> {reported}")
     except Exception as exc:
-        sys.stderr.write(f"coverage report failed: {exc}\n")
-        return 13
+        # pytest-cov compares an empty measurement with the requested floor
+        # as zero coverage. Other report failures remain operational errors.
+        if isinstance(exc, coverage.exceptions.NoDataError) and effective_fail_under > 0:
+            threshold_error = _check_fail_under(0.0, effective_fail_under, precision)
+        else:
+            sys.stderr.write(f"coverage report failed: {exc}\n")
+            return 13
 
     print("PYRN_COV_JSON:" + json.dumps({
         "merged": merged,
@@ -3141,8 +3192,7 @@ async fn invoke_coverage_batch(
             cmd.env(k, v);
         }
     }
-    cmd.env("COVERAGE_FILE", data_file)
-        .env_remove("PYTHONDONTWRITEBYTECODE");
+    cmd.env("COVERAGE_FILE", data_file);
     if let Some(ref pycache) = pycache_prefix {
         cmd.env("PYTHONPYCACHEPREFIX", pycache);
     }
@@ -3580,6 +3630,32 @@ mod tests {
                     .any(|(k, v)| k == removed && v.is_none())
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_worker_in_read_only_runtime_preserves_publication_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if current_unix_uid() == Some(0) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let prepare =
+            || CacheLayout::prepare(Some(&cache), SlotRole::Agent, temp.path(), "python", "");
+        let layout = prepare().unwrap();
+        fs::remove_file(layout.worker_script).unwrap();
+        fs::set_permissions(&layout.runtime_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = prepare();
+        fs::set_permissions(&layout.runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
     }
 
     #[cfg(windows)]
@@ -4645,6 +4721,7 @@ try:
         ts_redir = pathlib.Path(ibe.cache_from_source(str(ts_mod_path)))
         assert os.path.normcase(str(ts_redir)).startswith(os.path.normcase(str(prefix)))
         assert ts_redir.is_file(), f"expected redirected timestamp pyc at {ts_redir}"
+        assert int.from_bytes(ts_redir.read_bytes()[4:8], "little") == 3
 
         # Checked hash-based .pyc with same-size edit and pinned exact mtime_ns.
         m_hash = importlib.import_module("pyrn_unit_reload_hash")

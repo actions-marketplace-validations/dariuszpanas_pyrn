@@ -29,7 +29,7 @@ use crate::progress::{LiveProgress, LogProgress};
 use crate::protocol::{
     CheckedRunUnit, ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile,
     ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome,
-    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    TestRecord, UnitCollection, WorkerCommand, WorkerEvent, WorkerStats,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{
@@ -333,6 +333,8 @@ pub struct LiveWorker {
     pub loaded_subdir_conftests: BTreeSet<PathBuf>,
     /// True once this worker registered a dynamic pytest plugin during unit collection/execution.
     pub tainted_dynamic_plugin: bool,
+    /// A test closed an output stream needed by subsequent collection or capture.
+    pub output_closed: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
@@ -528,6 +530,10 @@ fn is_rerun_recovery(outcome: TestOutcome) -> bool {
 }
 
 impl LiveWorker {
+    fn needs_recycle(&self) -> bool {
+        self.tainted_dynamic_plugin || self.output_closed
+    }
+
     pub async fn send_cmd(&mut self, cmd: &WorkerCommand) -> Result<()> {
         self.send_wire(cmd).await
     }
@@ -547,6 +553,13 @@ impl LiveWorker {
         };
         let ev: WorkerEvent = serde_json::from_str(line.trim_end())
             .with_context(|| format!("decode worker event: {}", line.trim()))?;
+        if let WorkerEvent::UnitDone {
+            output_closed: true,
+            ..
+        } = ev
+        {
+            self.output_closed = true;
+        }
         if matches!(
             ev,
             WorkerEvent::UnitCollected {
@@ -1033,6 +1046,7 @@ pub async fn spawn_worker_with_generation(
         warm_files: HashSet::new(),
         loaded_subdir_conftests: BTreeSet::new(),
         tainted_dynamic_plugin: false,
+        output_closed: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
         independent_conftests: hello.independent_conftests,
@@ -1086,6 +1100,20 @@ fn build_worker_boot_json(
         }
         None => None,
     };
+    let invocation_dir =
+        env_override_lookup(&spec.env_overrides, crate::env_fp::INVOCATION_DIR_KEY)
+            .filter(|dir| *dir != ENV_REMOVE_SENTINEL);
+    // Only the caller's own working directory can authorize an external
+    // junction. A relative path supplied via configuration alone cannot.
+    let invocation_alias = cfg!(windows)
+        && invocation_dir.is_some_and(|dir| {
+            // The root may already have a long path or normalized drive
+            // spelling even when the caller used an 8.3 alias.
+            let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize) else {
+                return false;
+            };
+            std::fs::canonicalize(spec.project_root.join(dir)).is_ok_and(|path| path == cwd)
+        });
     Ok(json!({
         "host": spec.host,
         "port": spec.port,
@@ -1093,8 +1121,8 @@ fn build_worker_boot_json(
         "worker_id": worker_id,
         "lane": lane.as_str(),
         "project_root": spec.project_root.to_string_lossy(),
-        "invocation_dir": env_override_lookup(&spec.env_overrides, crate::env_fp::INVOCATION_DIR_KEY)
-            .filter(|dir| *dir != ENV_REMOVE_SENTINEL),
+        "invocation_dir": invocation_dir,
+        "invocation_alias": invocation_alias,
         "config_file": spec.config_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "trusted_config_root": trusted_config_root,
         "conftest_seed_dir": effective_seed,
@@ -1554,6 +1582,7 @@ pub async fn spawn_worker_pool(
             warm_files: HashSet::new(),
             loaded_subdir_conftests: BTreeSet::new(),
             tainted_dynamic_plugin: false,
+            output_closed: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
             independent_conftests: hello.independent_conftests,
@@ -1750,16 +1779,34 @@ pub(crate) fn worker_groups_for_run(
     files: &[DiscoveredFile],
     pythonpath: &[String],
     args: &[String],
-) -> crate::worker_groups::WorkerGroups {
-    if crate::discovery::wants_stepwise(args) {
-        // Pytest's stepwise plugin needs a single ordered collection, one stop
-        // decision and a single writer for the resume point.
-        return files
+    scope: crate::discovery::collection_hooks::CollectionScope,
+    collect_only: bool,
+) -> (
+    crate::worker_groups::WorkerGroups,
+    Option<crate::worker_groups::WorkerGroups>,
+) {
+    use crate::discovery::collection_hooks::CollectionScope;
+    let stepwise = crate::discovery::wants_stepwise(args);
+    if stepwise || scope != CollectionScope::Independent {
+        // Keep a single ordered collection. Each parallel copy sees all items
+        // before selecting its share of the real fixture and marker groups.
+        let label = if stepwise {
+            "stepwise"
+        } else {
+            "collection hook"
+        };
+        let inventory = files
             .iter()
-            .map(|f| (f.rel_path.clone(), BTreeSet::from(["stepwise".to_owned()])))
+            .map(|f| (f.rel_path.clone(), BTreeSet::from([label.to_owned()])))
             .collect();
+        let owners = (!stepwise && !collect_only && scope == CollectionScope::PerWorker)
+            .then(|| crate::worker_groups::collect_worker_groups(project_root, files, pythonpath));
+        return (inventory, owners);
     }
-    crate::worker_groups::collect_worker_groups(project_root, files, pythonpath)
+    (
+        crate::worker_groups::collect_worker_groups(project_root, files, pythonpath),
+        None,
+    )
 }
 
 pub(crate) fn discover_run_files(
@@ -1987,11 +2034,13 @@ async fn execute_cold_run_inner(
     let conftest_seed_dir = seeds
         .next()
         .or_else(|| find_conftest_seed_dir(&cfg.project_root, &files));
-    let worker_groups = worker_groups_for_run(
+    let (worker_groups, inventory_groups) = worker_groups_for_run(
         &cfg.project_root,
         &files,
         &conftest_pythonpath,
         &worker_extra_args,
+        grouping.collection,
+        cfg.collect_only,
     );
     let learn_collection_reflection = cfg.role == SlotRole::Verify
         && cfg.tier == ConfidenceTier::StrictImpacted
@@ -2018,6 +2067,7 @@ async fn execute_cold_run_inner(
             cfg.priority_empty_candidates.as_ref(),
             scopes,
             &worker_groups,
+            inventory_groups.as_ref(),
             crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
                 .is_some_and(module_fixture_sharding_enabled),
             reflection_hints.as_ref(),
@@ -2232,6 +2282,7 @@ async fn execute_cold_run_inner(
         primed = first.pop();
     }
     queue.set_package_grouping(&files, &grouping);
+    queue.collection_nodeids = resolved_targets.explicit_nodeids_by_file.clone();
     // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
     let parallel_units = herm_units + sqlite_units;
     let budget = detect_worker_budget(
@@ -2558,6 +2609,7 @@ struct PoolExecState {
     shared_collected: Arc<Mutex<Vec<String>>>,
     shared_traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     shared_collect_errors: Arc<Mutex<Vec<String>>>,
+    shared_collect_skips: Arc<Mutex<BTreeMap<String, String>>>,
     shared_warnings: Arc<Mutex<WarningSummary>>,
     shared_empty_files: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     shared_zero_test_files: Arc<Mutex<BTreeSet<String>>>,
@@ -2665,6 +2717,7 @@ impl PoolExecState {
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
             shared_collect_errors: Arc::new(Mutex::new(Vec::new())),
+            shared_collect_skips: Arc::default(),
             shared_warnings: Arc::new(Mutex::new(WarningSummary::default())),
             shared_empty_files: Arc::new(Mutex::new(Vec::new())),
             shared_zero_test_files: Arc::new(Mutex::new(BTreeSet::new())),
@@ -2710,6 +2763,7 @@ impl PoolExecState {
         let collected_store = Arc::clone(&self.shared_collected);
         let trace_store = Arc::clone(&self.shared_traces);
         let col_errs = Arc::clone(&self.shared_collect_errors);
+        let col_skips = Arc::clone(&self.shared_collect_skips);
         let warning_store = Arc::clone(&self.shared_warnings);
         let empty_files_store = Arc::clone(&self.shared_empty_files);
         let zero_test_files_store = Arc::clone(&self.shared_zero_test_files);
@@ -2759,6 +2813,7 @@ impl PoolExecState {
                 collected_store,
                 trace_store,
                 col_errs,
+                col_skips,
                 warning_store,
                 empty_files_store,
                 zero_test_files_store,
@@ -3021,14 +3076,15 @@ impl PoolExecState {
                 .collect();
 
             if !failing_indices.is_empty() {
+                let inventory = self
+                    .shared_queue
+                    .lock()
+                    .await
+                    .collection_inventory()
+                    .cloned();
                 let mut rerun_map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
                 for idx in failing_indices {
-                    let file = all_results[idx]
-                        .nodeid
-                        .split("::")
-                        .next()
-                        .unwrap_or("")
-                        .to_owned();
+                    let file = flake_retry_key(inventory.as_ref(), &all_results[idx].nodeid);
                     rerun_map.entry(file).or_default().push(idx);
                 }
 
@@ -3049,17 +3105,22 @@ impl PoolExecState {
                         }
                         still_failing = true;
                         let mut sub_seq = 0usize;
-                        let conftest_scopes_snap = {
+                        let paths = inventory
+                            .as_ref()
+                            .map_or(std::slice::from_ref(file), |u| u.paths.as_slice());
+                        let (conftest_scopes_snap, adopted) = {
                             let q = self.shared_queue.lock().await;
-                            q.file_conftest_scopes().clone()
+                            (
+                                q.file_conftest_scopes().clone(),
+                                q.non_isolated_conftests_for_paths(paths),
+                            )
                         };
                         while !remaining_nodeids.is_empty() {
-                            let file_slice = std::slice::from_ref(file);
                             let chosen_idx = worker_pool.iter().rposition(|cand| {
                                 worker_compatible_with_paths(
                                     &cand.loaded_subdir_conftests,
-                                    cand.tainted_dynamic_plugin,
-                                    file_slice,
+                                    cand.needs_recycle(),
+                                    paths,
                                     &conftest_scopes_snap,
                                 )
                             });
@@ -3139,18 +3200,12 @@ impl PoolExecState {
                             } else {
                                 break;
                             };
-                            if let Some(sc) = conftest_scopes_snap
-                                .get(file.as_str())
-                                .or_else(|| conftest_scopes_snap.get(&file.replace('\\', "/")))
-                            {
-                                w.loaded_subdir_conftests
-                                    .extend(sc.non_isolated_conftests.iter().cloned());
-                            }
+                            w.loaded_subdir_conftests.extend(adopted.iter().cloned());
                             sub_seq += 1;
                             let unit = WorkUnit {
                                 unit_id: format!("flake-r{attempt}-s{sub_seq}"),
                                 lane: w.lane,
-                                paths: vec![file.clone()],
+                                paths: paths.to_vec(),
                                 shard_index: 0,
                                 shard_total: 1,
                                 explicit_nodeids: Some(remaining_nodeids.clone()),
@@ -3158,7 +3213,10 @@ impl PoolExecState {
                                 estimated_ms: 100.0,
                                 retry_attempt: attempt,
                                 priority: true,
-                                speculative_custom_paths: Vec::new(),
+                                speculative_custom_paths: inventory
+                                    .as_ref()
+                                    .map(|u| u.speculative_custom_paths.clone())
+                                    .unwrap_or_default(),
                             };
                             let unit_cov_file =
                                 resolve_worker_unit_cov_file(&w, self.run_cov_shard_dir.as_deref());
@@ -3166,15 +3224,14 @@ impl PoolExecState {
                                 .explicit_init_paths
                                 .as_ref()
                                 .map(|s| s.iter().cloned().collect());
-                            let check_package_scope =
-                                self.shared_queue.lock().await.check_package_scope(&unit);
+                            let collection = self.shared_queue.lock().await.unit_collection(&unit);
                             let rerun = if let Some(ref mut watcher) = interrupt {
                                 tokio::select! {
                                     res = run_single_unit_for_flake(
                                         &self.testrun_uid,
                                         &mut w,
                                         &unit,
-                                        check_package_scope,
+                                        collection,
                                         cfg.markers.as_deref(),
                                         cfg.keyword.as_deref(),
                                         cfg.test_timeout_secs.max(1),
@@ -3204,7 +3261,7 @@ impl PoolExecState {
                                     &self.testrun_uid,
                                     &mut w,
                                     &unit,
-                                    check_package_scope,
+                                    collection,
                                     cfg.markers.as_deref(),
                                     cfg.keyword.as_deref(),
                                     cfg.test_timeout_secs.max(1),
@@ -3378,7 +3435,8 @@ impl PoolExecState {
 
         let mut passed = 0usize;
         let mut failed = 0usize;
-        let mut skipped = 0usize;
+        let collection_skips = std::mem::take(&mut *self.shared_collect_skips.lock().await);
+        let mut skipped = collection_skips.len();
         let mut xfailed = 0usize;
         let mut xpassed = 0usize;
         let mut errors = 0usize;
@@ -3528,6 +3586,7 @@ impl PoolExecState {
             coverage_reports: Vec::new(),
             coverage_threshold_error: None,
             collection_errors: collect_errors,
+            collection_skips,
             warnings: warnings.records,
             warnings_dropped: warnings.dropped,
             warnings_suppressed: warnings.suppressed,
@@ -3813,6 +3872,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         warm_files: HashSet::new(),
                         loaded_subdir_conftests: BTreeSet::new(),
                         tainted_dynamic_plugin: false,
+                        output_closed: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
                         independent_conftests: hello.independent_conftests,
@@ -3870,6 +3930,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     warm_files: HashSet::new(),
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
+                    output_closed: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -3933,6 +3994,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     warm_files: HashSet::new(),
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
+                    output_closed: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -4065,7 +4127,7 @@ pub(crate) async fn execute_on_pool_with_session_finalization(
             w.slot_index,
             w.lane,
             w.loaded_subdir_conftests.clone(),
-            w.tainted_dynamic_plugin,
+            w.needs_recycle(),
         );
     }
     let state = PoolExecState::new(
@@ -4276,6 +4338,7 @@ async fn run_worker_loop(
     collected_store: Arc<Mutex<Vec<String>>>,
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
+    collect_skips: Arc<Mutex<BTreeMap<String, String>>>,
     warning_store: Arc<Mutex<WarningSummary>>,
     empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     zero_test_files_store: Arc<Mutex<BTreeSet<String>>>,
@@ -4348,6 +4411,11 @@ async fn run_worker_loop(
             if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
                 break PopDecision::Done;
             }
+            // A finish hook must not observe another shard on the same session.
+            // Recovery units are still eligible after a worker replacement.
+            if did_work && q.pending_inventory_shard() {
+                break PopDecision::Done;
+            }
             if did_work && worker.lane != ResourceLane::SerialExternal && !q.has_serial_external() {
                 let remaining = q.remaining();
                 let booting = booting_general.load(Ordering::Acquire);
@@ -4391,7 +4459,7 @@ async fn run_worker_loop(
                 worker.lane,
                 &worker.warm_files,
                 &worker.loaded_subdir_conftests,
-                worker.tainted_dynamic_plugin,
+                worker.needs_recycle(),
             );
             if is_initial_boot && matches!(decision, PopDecision::Run(_)) {
                 q.record_cold_dispatch(
@@ -4407,14 +4475,14 @@ async fn run_worker_loop(
             boot_guard.release();
             break decision;
         };
-        let (unit, shard_positions, check_package_scope) = match pop_decision {
+        let (unit, shard_positions, collection) = match pop_decision {
             PopDecision::Run(u) => {
                 let q = queue.lock().await;
                 let adopted = q.non_isolated_conftests_for_paths(&u.paths);
                 worker.loaded_subdir_conftests.extend(adopted);
                 let positions = q.shard_positions(&u);
-                let check_package_scope = q.check_package_scope(&u);
-                (u, positions, check_package_scope)
+                let collection = q.unit_collection(&u);
+                (u, positions, collection)
             }
             PopDecision::RecycleWorker => {
                 let Some(fresh_w) = recycle_slot_worker(
@@ -4446,13 +4514,14 @@ async fn run_worker_loop(
         did_work = true;
         let _busy_guard = progress.worker_busy_guard();
 
-        // The flags only transition to true. Once either is set the
+        // The flags only transition to true. Once any is set the
         // unified runner cannot store any results from this invocation.
         // Finish every test and every hook. A requested trace, a possible
         // cache hit or an impact run always retains full observation.
         if trace
             && trace_for_seed_only
             && (dynamic_plugin_flag.load(Ordering::Acquire)
+                || audit_callback_flag.load(Ordering::Acquire)
                 || session_finalization_flag
                     .needs_results
                     .load(Ordering::Acquire))
@@ -4525,7 +4594,7 @@ async fn run_worker_loop(
             testrun_uid: &testrun_uid,
             command: &cmd,
             item_checks: &checks,
-            check_package_scope,
+            collection,
         };
         if let Err(send_err) = worker.send_wire(&wire).await {
             queue.lock().await.push_front(unit);
@@ -4542,6 +4611,7 @@ async fn run_worker_loop(
                 queue.lock().await.unregister_worker_slot(worker.slot_index);
                 break;
             }
+            did_work = false;
             sent_reflect_lines =
                 boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
             queue.lock().await.register_worker_slot(
@@ -4611,25 +4681,49 @@ async fn run_worker_loop(
                         dropped,
                         suppressed,
                     } => {
-                        warning_store
-                            .lock()
-                            .await
-                            .record(warnings, dropped, suppressed);
+                        warning_store.lock().await.record_unit(
+                            warnings,
+                            dropped,
+                            suppressed,
+                            unit.shard_total > 1 && unit.paths.len() > 1,
+                        );
                     }
                     WorkerEvent::UnitCollected {
                         unit_id,
+                        inventory_digest,
                         nodeids,
                         deselected,
                         collect_ms,
+                        collection_skips,
                         empty_files,
                         zero_test_files,
                         dynamic_plugin_registered,
                         ..
                     } => {
+                        if unit.shard_total > 1
+                            && unit.paths.len() > 1
+                            && !queue.lock().await.inventory_agrees(inventory_digest)
+                        {
+                            let message =
+                                "workers collected different test inventories before partitioning";
+                            let mut errors = collect_errors.lock().await;
+                            if !errors.iter().any(|err| err == message) {
+                                errors.push(message.to_owned());
+                                record_failure_and_notify(
+                                    &failure_count,
+                                    maxfail,
+                                    &maxfail_notify,
+                                    1,
+                                );
+                            }
+                        }
                         if unit_id != unit.unit_id || !collected_nodeids.is_empty() {
                             checks.clear();
                         }
                         stats.collect_ms += collect_ms;
+                        if !collection_skips.is_empty() {
+                            collect_skips.lock().await.extend(collection_skips);
+                        }
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
@@ -4656,10 +4750,15 @@ async fn run_worker_loop(
                     WorkerEvent::UnitCollectError {
                         collect_ms,
                         error,
+                        additional_errors,
+                        collection_skips,
                         dynamic_plugin_registered,
                         ..
                     } => {
                         stats.collect_ms += collect_ms;
+                        if !collection_skips.is_empty() {
+                            collect_skips.lock().await.extend(collection_skips);
+                        }
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                             worker.tainted_dynamic_plugin = true;
@@ -4670,15 +4769,30 @@ async fn run_worker_loop(
                                 true,
                             );
                         }
-                        collect_errors
-                            .lock()
-                            .await
-                            .push(format!("{}: {error}", unit.paths.join(",")));
-                        if record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1) {
+                        let added = {
+                            let mut errors = collect_errors.lock().await;
+                            let before = errors.len();
+                            for message in std::iter::once(error).chain(additional_errors) {
+                                if unit.shard_total == 1 || !errors.contains(&message) {
+                                    errors.push(message);
+                                }
+                            }
+                            errors.len() - before
+                        };
+                        if added > 0
+                            && record_failure_and_notify(
+                                &failure_count,
+                                maxfail,
+                                &maxfail_notify,
+                                added,
+                            )
+                        {
                             hit_maxfail_locally = true;
                         }
                         progress.collected(&unit.unit_id, 0);
-                        progress.on_collection_error();
+                        for _ in 0..added {
+                            progress.on_collection_error();
+                        }
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
@@ -5104,6 +5218,7 @@ async fn run_worker_loop(
                 }
                 break;
             }
+            did_work = false;
             sent_reflect_lines =
                 boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
             queue.lock().await.register_worker_slot(
@@ -5118,9 +5233,10 @@ async fn run_worker_loop(
         // inline before dispatching further units so flakes that recover on rerun do not
         // prematurely trip `--maxfail`, while exhausted deterministic failures stop immediately.
         if maxfail.is_some() && reruns > 0 && !unit_failures_to_verify.is_empty() && worker_alive {
+            let inventory = queue.lock().await.collection_inventory().cloned();
             let mut verify_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for nid in unit_failures_to_verify {
-                let file = nid.split("::").next().unwrap_or("").to_owned();
+                let file = flake_retry_key(inventory.as_ref(), &nid);
                 verify_by_file.entry(file).or_default().push(nid);
             }
 
@@ -5138,7 +5254,9 @@ async fn run_worker_loop(
                         let rerun_unit = WorkUnit {
                             unit_id: format!("ff-r{attempt}-s{sub_seq}"),
                             lane: worker.lane,
-                            paths: vec![file.clone()],
+                            paths: inventory
+                                .as_ref()
+                                .map_or_else(|| vec![file.clone()], |u| u.paths.clone()),
                             shard_index: 0,
                             shard_total: 1,
                             explicit_nodeids: Some(attempt_remaining.clone()),
@@ -5146,18 +5264,21 @@ async fn run_worker_loop(
                             estimated_ms: 100.0,
                             retry_attempt: attempt,
                             priority: true,
-                            speculative_custom_paths: Vec::new(),
+                            speculative_custom_paths: inventory
+                                .as_ref()
+                                .map(|u| u.speculative_custom_paths.clone())
+                                .unwrap_or_default(),
                         };
-                        let (is_compat, adopted_conftests, check_package_scope) = {
+                        let (is_compat, adopted_conftests, collection) = {
                             let q = queue.lock().await;
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
-                                worker.tainted_dynamic_plugin,
+                                worker.needs_recycle(),
                                 &rerun_unit.paths,
                                 q.file_conftest_scopes(),
                             );
                             let adopted = q.non_isolated_conftests_for_paths(&rerun_unit.paths);
-                            (compat, adopted, q.check_package_scope(&rerun_unit))
+                            (compat, adopted, q.unit_collection(&rerun_unit))
                         };
                         if !is_compat {
                             let Some(fresh_w) = recycle_slot_worker(
@@ -5194,7 +5315,7 @@ async fn run_worker_loop(
                                 worker.slot_index,
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
-                                worker.tainted_dynamic_plugin,
+                                worker.needs_recycle(),
                             );
                         }
                         let rerun_cov_file =
@@ -5203,7 +5324,7 @@ async fn run_worker_loop(
                             &testrun_uid,
                             &mut worker,
                             &rerun_unit,
-                            check_package_scope,
+                            collection,
                             markers.as_deref(),
                             keyword.as_deref(),
                             timeout_secs,
@@ -5519,6 +5640,14 @@ async fn try_respawn(
     }
 }
 
+// A complete collection is one retry group. Collect the same paths again for
+// the hooks, but run only the explicit failed node IDs, without re-sharding.
+fn flake_retry_key(inventory: Option<&WorkUnit>, nodeid: &str) -> String {
+    inventory
+        .and_then(|unit| unit.paths.first().cloned())
+        .unwrap_or_else(|| nodeid.split("::").next().unwrap_or_default().to_owned())
+}
+
 struct FlakeRerunResult {
     outcomes: Vec<(String, TestOutcome)>,
     warnings: WarningSummary,
@@ -5537,7 +5666,7 @@ async fn run_single_unit_for_flake(
     testrun_uid: &str,
     worker: &mut LiveWorker,
     unit: &WorkUnit,
-    check_package_scope: Option<Vec<String>>,
+    collection: UnitCollection,
     markers: Option<&str>,
     keyword: Option<&str>,
     timeout_secs: u64,
@@ -5591,7 +5720,7 @@ async fn run_single_unit_for_flake(
         testrun_uid,
         command: &cmd,
         item_checks: &BTreeMap::new(),
-        check_package_scope,
+        collection,
     };
     if worker.send_wire(&wire).await.is_err() {
         res.worker_faulted = true;
@@ -5927,6 +6056,7 @@ pub fn empty_report(
         coverage_reports: Vec::new(),
         coverage_threshold_error: None,
         collection_errors: Vec::new(),
+        collection_skips: BTreeMap::new(),
         warnings: Vec::new(),
         warnings_dropped: 0,
         warnings_suppressed: false,

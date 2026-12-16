@@ -476,7 +476,7 @@ fn detect_session_cache_block(
     if !ctx.cache_enabled || ctx.collect_only || ctx.cache_seeded > 0 || report.results.is_empty() {
         return None;
     }
-    let cause = match (
+    let mut cause = match (
         report.dynamic_plugin_registered,
         report.session_finalization_required,
     ) {
@@ -487,14 +487,31 @@ fn detect_session_cache_block(
             "A pytest plugin was registered or removed during the run, even if it was later restored."
         }
         (false, Some(true)) => "PyRN had to finalize a worker session before returning results.",
-        _ => return None,
+        _ => "",
+    }
+    .to_owned();
+    if report.unverified_audit_callback {
+        if !cause.is_empty() {
+            cause.push(' ');
+        }
+        cause.push_str("PyRN could not verify Python audit callbacks in a worker.");
+    }
+    if cause.is_empty() {
+        return None;
+    }
+    let check = if report.unverified_audit_callback {
+        "Check worker startup and sys.addaudithook registrations."
+    } else {
+        "Check pytest plugins and session hooks."
     };
     Some(BottleneckHint {
         code: "cache_session_blocked".to_owned(),
         severity: BottleneckSeverity::Info,
         summary: "PyRN could not save test results for reuse in this session".to_owned(),
-        cause: cause.to_owned(),
-        suggestion: "Check pytest plugins and session hooks. Explicit --trace keeps dependency tracking active even when caching is unavailable.".to_owned(),
+        cause,
+        suggestion: format!(
+            "{check} Explicit --trace keeps dependency tracking active even when caching is unavailable."
+        ),
     })
 }
 
@@ -2037,10 +2054,19 @@ pub fn format_junit_xml(report: &RunReport, suite_name: &str) -> String {
     let mut results: Vec<&TestRecord> = report.results.iter().collect();
     results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
 
-    let total_tests = results.len() + report.collection_errors.len();
+    // An explicit item under a skipped module produces a usage diagnostic
+    // (exit 4), but pytest's JUnit inventory only contains the skipped module.
+    let collection_errors = report.collection_errors.iter().filter(|error| {
+        !(report.exit_code == 4
+            && error
+                .strip_prefix("ERROR: not found: ")
+                .and_then(|selector| selector.split_once("::"))
+                .is_some_and(|(file, _)| report.collection_skips.contains_key(file)))
+    });
+    let mut errors = collection_errors.clone().count();
+    let total_tests = results.len() + errors + report.collection_skips.len();
     let mut failures = 0usize;
-    let mut errors = report.collection_errors.len();
-    let mut skipped = 0usize;
+    let mut skipped = report.collection_skips.len();
 
     for r in &results {
         match r.outcome {
@@ -2177,7 +2203,33 @@ pub fn format_junit_xml(report: &RunReport, suite_name: &str) -> String {
         }
     }
 
-    for (idx, err) in report.collection_errors.iter().enumerate() {
+    for (nodeid, reason) in &report.collection_skips {
+        let (class, name) = if nodeid.contains("::") {
+            split_nodeid_classname_name(nodeid)
+        } else {
+            (
+                String::new(),
+                nodeid
+                    .strip_suffix(".py")
+                    .unwrap_or(nodeid)
+                    .replace('/', "."),
+            )
+        };
+        let _ = writeln!(
+            xml,
+            "    <testcase classname=\"{}\" name=\"{}\" time=\"0.000000\">",
+            xml_escape_attr(&class),
+            xml_escape_attr(&name),
+        );
+        let _ = writeln!(
+            xml,
+            "      <skipped message=\"collection skipped\">{}</skipped>",
+            xml_escape_text(reason),
+        );
+        xml.push_str("    </testcase>\n");
+    }
+
+    for (idx, err) in collection_errors.enumerate() {
         let msg = xml_escape_attr(&junit_short_message(Some(err), "collection error"));
         let body = xml_escape_text(err);
         let _ = writeln!(

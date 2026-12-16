@@ -4550,7 +4550,7 @@ impl DependencyGraph {
             .collect();
 
         // An unindexed path can be absent or ignored. Neither Git nor an open
-        // trace observes a successful existence check. Follow only executable
+        // trace observes a successful existence or size check. Follow only executable
         // edges from those probes and prevent hits from the opposite state.
         let mut unindexed_probes = BTreeSet::new();
         let mut probes: Vec<_> = py_files
@@ -4961,7 +4961,8 @@ impl DependencyGraph {
         }
 
         let workspace = crate::workspace::Workspace::resolve(tree, &config.project);
-        let env_fingerprint = compute_env_fingerprint(&config, &raw_hashes, workspace.as_ref());
+        let env_fingerprint =
+            compute_env_fingerprint(&config, &raw_hashes, workspace.as_ref(), None);
         let project_fingerprint = compute_project_fingerprint(
             &source_roots,
             &raw_hashes,
@@ -5722,7 +5723,13 @@ impl DependencyGraph {
                         if covered_by_lines {
                             continue;
                         }
-                        if let Some(sdef) = p.symbols.get(top_sym) {
+                        // A symbol trace includes class creation and calls to
+                        // unrelated methods. Neither enters a lazy method.
+                        let could_reflect = deferred_teardown
+                            || p.class_reflect_methods.get(top_sym).is_none_or(|methods| {
+                                methods.iter().any(|m| qual_contains_execution(m, qualname))
+                            });
+                        if could_reflect && let Some(sdef) = p.symbols.get(top_sym) {
                             for r in &sdef.taint_reasons {
                                 if is_reflect_taint_reason(r) {
                                     exec_reflect_reasons.push(r.clone());
@@ -5958,6 +5965,16 @@ impl DependencyGraph {
                 reasons.dedup();
                 *slot = CacheSafety::TaintedAlwaysRun { reasons };
             });
+        // An open trace cannot establish the result of a stat or dynamic
+        // existence probe. Use the per-test reasons after symbol and fixture
+        // filtering so importing an unrelated helper does not force selection.
+        for (test, safety) in graph.tests.iter().zip(&graph.test_safety) {
+            if let CacheSafety::TaintedAlwaysRun { reasons } = safety
+                && reasons.iter().any(|r| crate::parser::is_fs_probe_taint(r))
+            {
+                graph.unversioned_input_files.insert(test.file_path.clone());
+            }
+        }
         if let Some(index) = dynamic {
             graph.index_passive_providers(
                 index,
@@ -12535,6 +12552,8 @@ fn propagate_cross_module_reflective_returning(
                         entry.sort();
                     }
                 }
+                // The parser's method attribution predates this extra site.
+                p.class_reflect_methods.remove(&sym);
                 if !p.symbol_reflect_lines_incomplete.contains(&sym) {
                     let spans = p.symbol_reflect_lines.entry(sym).or_default();
                     spans.push((sline, eline));
@@ -14005,10 +14024,24 @@ pub(crate) fn edge_is_only_repo_asset(detail: &EdgeDetail) -> bool {
         })
 }
 
+impl DependencyGraph {
+    /// Restrict the ambient configuration key when pytest's own startup read
+    /// is verified by the runner. All actual file dependencies keep raw hashes.
+    pub fn apply_cold_config_projection(&mut self, tree: &dyn TreeSource) {
+        if let Some(project) = crate::workspace::cold_project_hash(tree, &self.config.project) {
+            self.env_fingerprint =
+                compute_env_fingerprint(&self.config, &self.raw_hashes, None, Some(&project));
+            self.project_fingerprint =
+                compute_project_fingerprint(&self.source_roots, &self.raw_hashes, Some(&project));
+        }
+    }
+}
+
 fn compute_env_fingerprint(
     config: &GraphConfig,
     raw_hashes: &BTreeMap<String, String>,
     workspace: Option<&crate::workspace::Workspace>,
+    cold_project: Option<&String>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_ENV_FP.as_bytes());
@@ -14038,6 +14071,7 @@ fn compute_env_fingerprint(
             let h = match (workspace, *key_file) {
                 (Some(w), "uv.lock") => &w.shared,
                 (Some(w), "pyproject.toml") => &w.project,
+                (None, "pyproject.toml") => cold_project.unwrap_or(h),
                 _ => h,
             };
             hasher.update(key_file.as_bytes());

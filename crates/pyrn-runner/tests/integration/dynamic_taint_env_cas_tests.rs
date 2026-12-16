@@ -3084,11 +3084,15 @@ def test_label(label):
         .await
         .expect("warm run");
     assert_eq!(warm.report.exit_code, 0, "{:?}", warm.report.results);
-    assert!(
-        warm.report.results.iter().any(|row| {
-            row.nodeid.ends_with("::test_label") && row.outcome == TestOutcome::Cached
-        })
-    );
+    // The two workspace owners rerun. Their grouped consumer has to run
+    // with them while the unrelated file retains its cache entry.
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid.ends_with("::test_independent") && row.outcome == TestOutcome::Cached
+    }));
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_label.py::test_label[ready]" && row.outcome == TestOutcome::Passed
+    }));
 
     write_text(&dependency, "LABEL = 'changed'\n");
     let changed = execute_unified_run_with_env(&opts, Some(&env))
@@ -3101,6 +3105,117 @@ def test_label(label):
 }
 
 #[tokio::test]
+async fn installed_plugin_startup_disproves_tentative_groups_without_conftests() {
+    use pyrn_core::config::PyrnConfig;
+    use pyrn_runner::discovery::{
+        DiscoveryOptions, ExplicitDiscoveryEnv, discover_test_files_with_cache_report,
+    };
+
+    let Some(python) = test_python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let site = tmp.path().join("site-packages");
+    let path = site.to_string_lossy();
+    write_text(&site.join("devtools/__init__.py"), "");
+    write_text(
+        &site.join("devtools/pytest_plugin.py"),
+        "import pytest\nfrom executing import registry\n@pytest.fixture\ndef sample(): return registry['answer']\n",
+    );
+    // Ordinary startup work in a transitive dependency, with no particular
+    // release's filenames, hashes or implementation required for parallelism.
+    write_text(
+        &site.join("executing/__init__.py"),
+        "from collections import UserDict\nclass Registry(UserDict): pass\nregistry = Registry(answer=7)\n",
+    );
+    write_text(&repo.join("tests/pkg/__init__.py"), "");
+    for name in ["a", "b"] {
+        write_text(
+            &repo.join(format!("tests/pkg/test_{name}.py")),
+            "def test_sample(sample): assert sample == 7\n",
+        );
+    }
+    let args = vec!["-p".to_owned(), "devtools.pytest_plugin".to_owned()];
+    let planned = discover_test_files_with_cache_report(
+        &repo,
+        &[],
+        None,
+        &PyrnConfig::load_from_dir(&repo),
+        &DiscoveryOptions {
+            extra_pytest_args: &args,
+            ..Default::default()
+        },
+        &ExplicitDiscoveryEnv {
+            disable_plugin_autoload: true,
+            pythonpath: Some(&path),
+            python_exe: Some(&python),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(planned.files.len(), 2);
+    for file in planned.files {
+        assert!(!file.package_fixture_roots.is_empty(), "{file:?}");
+    }
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into());
+    env.insert("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into());
+    env.insert("PYTHONPATH".into(), path.into_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(2),
+            cache_dir: Some(tmp.path().join("cache")),
+            extra_pytest_args: args,
+            ..RunConfig::default()
+        },
+        ..UnifiedRunOptions::default()
+    };
+    for (workers, grouped) in [(2, 0), (1, 2)] {
+        if grouped > 0 {
+            write_text(
+                &repo.join("tests/pkg/conftest.py"),
+                r#"import pytest
+@pytest.fixture(scope="package", autouse=True)
+def shared():
+    with open("events", "a") as f:
+        f.write("setup ")
+        yield
+        f.write("done ")
+"#,
+            );
+        }
+        let report = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .unwrap()
+            .report;
+        assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+        assert_eq!(report.workers_requested, workers, "{report:?}");
+        assert_eq!(
+            report
+                .schedule_diagnostics
+                .as_ref()
+                .unwrap()
+                .package_grouped_files,
+            grouped,
+            "{report:?}"
+        );
+        assert_eq!(
+            report
+                .worker_stats
+                .iter()
+                .filter(|w| w.tests_run > 0)
+                .count(),
+            workers
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join("events")).unwrap(),
+        "setup done "
+    );
+}
+
+#[tokio::test]
 async fn changing_an_installed_devtools_fixture_dependency_forces_a_rerun() {
     let Some(python) = test_python() else {
         return;
@@ -3110,7 +3225,7 @@ async fn changing_an_installed_devtools_fixture_dependency_forces_a_rerun() {
     let repo = tmp.path().join("repo");
     let site_packages = tmp.path().join("site-packages");
     // A locally maintained variant at the installed entry point must still
-    // be scanned. Its fixture dependencies can differ from the audited wheel.
+    // be scanned, including fixture dependencies outside the entry point.
     write_text(&site_packages.join("devtools/__init__.py"), "");
     write_text(
         &site_packages.join("devtools/pytest_plugin.py"),
@@ -4883,7 +4998,7 @@ async fn fork_audit_filter_blocks_reuse_and_reruns_fork_and_edited_reader() {
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
     env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
     env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
-    let options = UnifiedRunOptions {
+    let mut options = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo,
             python_exe: python,
@@ -4898,6 +5013,21 @@ async fn fork_audit_filter_blocks_reuse_and_reruns_fork_and_edited_reader() {
         cache: true,
         ..UnifiedRunOptions::default()
     };
+    // All three modules import fork_guard. Its callback becomes visible
+    // during collection of the first unit, before the other units start.
+    let implicit = execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!((implicit.report.exit_code, implicit.report.passed), (0, 3));
+    assert_eq!(
+        (implicit.report.tests_cached, implicit.cache_seeded),
+        (0, 0)
+    );
+    assert!(implicit.report.unverified_audit_callback);
+    assert_eq!(implicit.report.traces.len(), 1);
+    assert!(!implicit.report.trace_symbols_verified);
+
+    options.run.trace = true;
     let run = || execute_unified_run_with_env(&options, Some(&env));
     let cold = run().await.expect("cold run with a fork filter");
     assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
@@ -5072,7 +5202,7 @@ def test_emitted_source_origin():
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
     env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
     env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
-    let opts = UnifiedRunOptions {
+    let mut opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo,
             python_exe: python,
@@ -5088,6 +5218,27 @@ def test_emitted_source_origin():
         ..UnifiedRunOptions::default()
     };
 
+    // A callback registered in pytest_configure is already known at Hello.
+    // Both tests still run, including the one that relies on the callback.
+    let implicit = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!((implicit.report.exit_code, implicit.report.passed), (0, 2));
+    assert_eq!(
+        (implicit.report.tests_cached, implicit.cache_seeded),
+        (0, 0)
+    );
+    assert!(implicit.report.unverified_audit_callback);
+    assert!(implicit.report.traces.is_empty());
+    assert!(
+        implicit
+            .report
+            .bottlenecks
+            .iter()
+            .any(|hint| { hint.code == "cache_session_blocked" && hint.cause.contains("audit") })
+    );
+
+    opts.run.trace = true;
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run()
         .await
@@ -5111,6 +5262,16 @@ def test_emitted_source_origin():
     );
     assert_eq!(warm.report.passed, 2, "{:?}", warm.report.results);
     assert_eq!(edited.report.passed, 1, "{:?}", edited.report.results);
+
+    // Stopping cache-only tracing must neither suppress the callback nor
+    // turn the changed line into a cached pass.
+    opts.run.trace = false;
+    let repeated = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!((repeated.report.exit_code, repeated.report.failed), (1, 1));
+    assert_eq!(repeated.report.tests_cached, 0);
+    assert!(repeated.report.traces.is_empty());
 
     for (phase, output) in [("cold", cold), ("warm", warm), ("edited", edited)] {
         assert_eq!(output.report.tests_cached, 0, "{phase}");
@@ -6032,12 +6193,13 @@ async fn reflective_calls_block_reuse_through_imports_and_session_fixtures() {
     assert_eq!(out1.report.exit_code, 0, "{:?}", out1.report.results);
     assert_eq!(out1.report.passed, 9);
     assert_eq!(
-        out1.cache_seeded, 0,
-        "opaque reflective helpers should not seed CAS, got {}",
+        out1.cache_seeded, 1,
+        "only the independent Helper.safe method should seed CAS, got {}",
         out1.cache_seeded
     );
 
-    // All callers must execute with the conservative function-level policy.
+    // Entering Helper.safe does not enter Helper.unsafe. An untaken
+    // branch inside a reflective function still requires execution.
     let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
         .expect("run2");
@@ -6048,7 +6210,7 @@ async fn reflective_calls_block_reuse_through_imports_and_session_fixtures() {
     );
     assert_eq!(
         outcome(&out2, "::test_class_safe_method_caches"),
-        TestOutcome::Passed
+        TestOutcome::Cached
     );
     for uncached in [
         "::test_probe_computed_stat",
@@ -6093,7 +6255,7 @@ async fn reflective_calls_block_reuse_through_imports_and_session_fixtures() {
     );
     assert_eq!(
         outcome(&out3, "::test_class_safe_method_caches"),
-        TestOutcome::Passed
+        TestOutcome::Cached
     );
 
     // Boot/import-time reflective call in a shared non-test module persists across worker units

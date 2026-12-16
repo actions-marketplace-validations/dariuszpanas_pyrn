@@ -50,6 +50,43 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Keep nested pytest options and Windows junction paths when selecting tests.
+  Reject ambiguous option values before they can hide a failing test (#556).
+- Collect custom Python and data files through local and installed plugins.
+  Keep a single inventory for session collection hooks and dynamically
+  assigned worker groups. Count import-time skips in reports (#559).
+- Run independent files in parallel when a pytest finish hook needs the
+  complete collection. Report a collection error when workers disagree on
+  the tests or their assigned worker (#564).
+- Retire daemon workers when a hook leaves new attributes on pytest’s
+  session or configuration that could change the next run (#566).
+- Keep configured coverage targets when a later source expands to an empty
+  string. A final `--cov-reset` clears inherited sources and leaves JUnit
+  reporting enabled (#567).
+- Recheck tests that use file metadata or computed existence checks when
+  Git cannot see the input change (#568).
+- Apply explicit test IDs before collection hooks inspect the selected
+  items. Retries still see the original selection (#569).
+- Report each failed collector separately in JUnit XML, including when
+  workers collect the same modules (#570).
+- Count a redefined test name once and run its active definition instead
+  of reusing an ambiguous cached result (#572).
+- Check installed plugin behavior at startup and avoid redundant work for
+  empty package initializers (#554, #558).
+- Preserve live session patches and verify retained application state before
+  reusing a daemon worker (#553).
+- Limit reflection tracking to the methods that need it, avoid attributing
+  unused file probes to tests and report unresolved native callbacks (#530, #561).
+- Keep verified editable installs and unrelated formatting configuration
+  changes from invalidating independent cached tests (#557).
+- Finish sibling tests after a test closes its output stream. Fall back to
+  coverage.py's C tracer when Python monitoring slots are busy (#555).
+- Support marker listings, recover broken project configuration on explicit
+  request and use temporary storage when a run cannot write its cache (#560).
+- Stop tracing solely for cache storage after an unverified audit callback
+  prevents reuse. Keep explicit traces and impact analysis active (#544).
+- Track constructor inputs at the invocation that read them and share one
+  stack walk across cached inputs replayed by a single callback (#545).
 - Combine configured and command-line coverage targets, enforce the effective
   coverage threshold and collect one JUnit report across workers (#533).
 - Recheck inputs shared through Python caches, callbacks and generators.
@@ -74,10 +111,18 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Explain when pytest plugins or session hooks prevent result reuse.
   Skip further cache-only tracing once the session cannot save results,
   and keep explicit traces complete (#530).
-- Keep unchanged daemon workers warm with common conftest constants, loggers,
-  clients and engines. Recheck their state before reuse (#514).
-- Reduce call tracing overhead in hot loops and reuse hashes for large
-  environment files on eligible Windows NTFS volumes (#514, #515).
+- Reuse workers when PyRN can verify that conftest constants, regular
+  expressions and logger state are unchanged. Live resources or opaque
+  objects can still require a new worker (#514).
+- Avoid repeated tracing for some simple functions. Call-heavy tests can
+  still run slower with tracing enabled (#515).
+- Hash small Windows modules directly and share NTFS volume checks during
+  an environment scan (#547).
+- Validate mirrored bytecode for installed packages against source content
+  and honor `PYTHONDONTWRITEBYTECODE` (#549).
+- Keep inputs observed through callbacks and concurrent helper changes.
+  Require a runtime baseline for plugin-dependent impact runs (#550, #551,
+  #552).
 - Respect inherited Python encoding and Django live server settings. Honor
   package parametrization through aliases and let pytest run fixtures that
   plugins register after scheduling (#512).

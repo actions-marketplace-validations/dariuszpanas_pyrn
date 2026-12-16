@@ -233,20 +233,29 @@ pub fn open_cas_cache_recovering(path: &Path) -> Result<CasTestCache> {
 
 // Exported traces must carry the same startup evidence as cache-seeding runs.
 // A warm daemon may already have loaded its pytest configuration.
-fn extend_trace_plan(config: &mut RunConfig, graph: &DependencyGraph, daemon: bool) {
+fn extend_trace_plan(
+    config: &mut RunConfig,
+    graph: &DependencyGraph,
+    daemon: bool,
+    cold_project: bool,
+) {
     let mut plan = graph.fixture_trace_plan();
     // Carry the names of functions containing unresolved reflection. A call
     // can conservatively block reuse without decoding a single instruction.
     if config.trace_symbols {
         for (file, parsed) in &graph.py_files {
             for (symbol, spans) in &parsed.symbol_reflect_lines {
-                if !spans.is_empty() {
+                if let Some(methods) = parsed.class_reflect_methods.get(symbol) {
+                    for method in methods {
+                        plan.insert(format!("{file}::{method}"), Vec::new());
+                    }
+                } else if !spans.is_empty() {
                     plan.insert(format!("{file}::{symbol}"), Vec::new());
                 }
             }
         }
     }
-    if !daemon && graph.has_isolated_workspace() {
+    if !daemon && (graph.has_isolated_workspace() || cold_project) {
         plan.insert("\0workspace-config:v1".to_owned(), Vec::new());
     }
     if !plan.is_empty() {
@@ -561,13 +570,49 @@ pub async fn execute_unified_run_with_empty_exit_code(
 
     // `project_dir`, `last_failed_path`, and `cas_db_path` depend only on `(role, project_root, python_exe)`,
     // so avoid walking the repository for `migrations_hash` here (cold/daemon execution computes it once).
-    let layout = CacheLayout::prepare(
-        run_cfg.cache_dir.as_deref(),
-        run_cfg.role,
-        &project_root,
-        &run_cfg.python_exe,
-        "",
-    )?;
+    let prepare = |base: Option<&Path>| {
+        CacheLayout::prepare(base, run_cfg.role, &project_root, &run_cfg.python_exe, "")
+    };
+    // Workers need a writable runtime even without --cache. Use one private
+    // directory for the entire cold run, including worker boot and finalization.
+    // Never substitute an empty store for a requested daemon or failure history.
+    let _temporary_cache;
+    let layout = match prepare(run_cfg.cache_dir.as_deref()) {
+        Ok(layout) => layout,
+        Err(error)
+            if !opts.daemon
+                && !run_cfg.last_failed
+                && !run_cfg.failed_first
+                && error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    )
+                }) =>
+        {
+            // The default merged coverage file lives inside the runtime.
+            // Never report a file we would immediately delete, or silently
+            // start --cov-append from an empty coverage database.
+            if run_cfg.coverage_enabled() && run_cfg.cov_out.is_none() && !run_cfg.collect_only {
+                return Err(error).context(
+                    "default coverage storage is not writable. Choose a persistent file with --cov-out or COVERAGE_FILE",
+                );
+            }
+            _temporary_cache = tempfile::Builder::new()
+                .prefix("pyrn-run-")
+                .tempdir()
+                .with_context(|| {
+                    format!("create temporary runtime after cache error: {error:#}")
+                })?;
+            eprintln!(
+                "pyrn warning: cache directory is not writable. Using temporary storage for this run."
+            );
+            run_cfg.cache_dir = Some(_temporary_cache.path().to_owned());
+            prepare(run_cfg.cache_dir.as_deref())?
+        }
+        Err(error) => return Err(error),
+    };
 
     // Stepwise needs pytest's full collection to validate its resume point.
     // Use the same authoritative configuration as normal impact selection.
@@ -640,7 +685,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             &effective.pyargs_search_paths,
         );
     }
-    let mut resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
+    let mut resolved_targets = discovery::resolve_run_targets(&project_root, &run_cfg.targets)?;
     let stepwise = (opts.tia || opts.cache) && sources.into_iter().any(discovery::wants_stepwise);
 
     if (!opts.tia && !opts.cache) || stepwise {
@@ -655,7 +700,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         {
             let graph =
                 DependencyGraph::build(&tree, None, GraphConfig::from_project(cand_pyrn_cfg));
-            extend_trace_plan(&mut exec_cfg, &graph, use_daemon);
+            extend_trace_plan(&mut exec_cfg, &graph, use_daemon, false);
         }
         let (mut report, streamed_live) = if use_daemon {
             // The daemon applies its startup defaults itself.
@@ -909,22 +954,25 @@ pub async fn execute_unified_run_with_empty_exit_code(
     }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
+    let explicit_plugins = !effective_discovery.active_plugins.is_empty()
+        || discovery::requests_plugin(&run_cfg.extra_pytest_args)
+        || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty());
+    let possible_autoload = env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+        .is_none_or(str::is_empty)
+        && !verified_empty_pytest_plugins(
+            &project_root,
+            &run_cfg.python_exe,
+            &env_map,
+            &effective_discovery.extra_pythonpath,
+        );
     // A running daemon may have loaded plugins before the current on-disk
     // inventory or client environment. Its startup contract omits that list.
     if use_daemon
+        || explicit_plugins
+        || possible_autoload
         || env_addopts.is_some_and(|v| !v.is_empty())
         || !effective_discovery.usefixtures.is_empty()
-        || !effective_discovery.active_plugins.is_empty()
-        || discovery::requests_plugin(&run_cfg.extra_pytest_args)
         || effective_discovery.doctest_modules
-        || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
-        || (env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
-            && !verified_empty_pytest_plugins(
-                &project_root,
-                &run_cfg.python_exe,
-                &env_map,
-                &effective_discovery.extra_pythonpath,
-            ))
     {
         base_graph_cfg.project.implicit_fixture_requests = true;
     }
@@ -1028,14 +1076,58 @@ pub async fn execute_unified_run_with_empty_exit_code(
     };
 
     let (eff_cfg, _) = base_graph_cfg.clone().effective_for_tier(run_cfg.tier);
-    let project_fp_prefix = compute_project_fp_prefix(&tree, &eff_cfg.project);
+    let cold_project = (opts.cache && !opts.tia && !opts.daemon && run_cfg.config_file.is_none())
+        .then(|| pyrn_core::workspace::cold_project_hash(&tree, &eff_cfg.project))
+        .flatten();
+    let project_fp_prefix =
+        compute_project_fp_prefix(&tree, &eff_cfg.project, cold_project.as_ref());
     let shared_trace_path = layout
         .cas_db_path
         .with_file_name(format!("dynamic_traces_{project_fp_prefix}.json"));
     let t_trace_load = Instant::now();
     let local_trace = read_trace_text(&persisted_trace_path);
-    let mut ambient = env_fp::ambient_runtime_fingerprint(&env_map);
-    let mut requires_baseline = env_fp::env_get(&env_map, "DJANGO_SETTINGS_MODULE").is_some();
+    // Git cannot see inputs consumed by pytest_configure. A trace from an
+    // invocation with a different plugin set cannot establish their absence.
+    use env_fp::write_lp;
+    let mut inputs = blake3::Hasher::new();
+    write_lp(&mut inputs, b"pyrn.impact-runtime.v1");
+    write_lp(
+        &mut inputs,
+        env_fp::ambient_runtime_fingerprint(&env_map).as_bytes(),
+    );
+    let installed = if possible_autoload && (opts.cache || opts.tia) {
+        discovery::installed_pytest_plugins(
+            &project_root,
+            &run_cfg.python_exe,
+            &env_map,
+            &effective_discovery.extra_pythonpath,
+        )
+    } else {
+        Vec::new()
+    };
+    for (name, module) in &installed {
+        write_lp(&mut inputs, name.as_bytes());
+        write_lp(&mut inputs, module.as_bytes());
+    }
+    for key in [
+        "PYTEST_PLUGINS",
+        "PYTEST_ADDOPTS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ] {
+        write_lp(
+            &mut inputs,
+            env_fp::env_get(&env_map, key)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+    }
+    for plugin in &effective_discovery.active_plugins {
+        write_lp(&mut inputs, plugin.as_bytes());
+    }
+    let mut ambient = inputs.finalize().to_hex().to_string();
+    let mut requires_baseline = explicit_plugins
+        || !installed.is_empty()
+        || env_fp::env_get(&env_map, "DJANGO_SETTINGS_MODULE").is_some();
     let mut import_roots_verified = import_roots.is_ok();
     if let Ok(roots) = &import_roots
         && !roots.external.is_empty()
@@ -1070,8 +1162,15 @@ pub async fn execute_unified_run_with_empty_exit_code(
     let trace_load_ms = trace_in_load_ms.saturating_add(t_trace_load.elapsed().as_millis() as u64);
 
     let mut verified_boot_absence = verify_boot_absence(&project_root, &dynamic_idx);
-    let graph = DependencyGraph::build_with_verified_boot_absence(
-        &tree,
+    let build_graph = |dynamic: Option<&DynamicTraceIndex>, config, absent: &BTreeSet<String>| {
+        let mut graph =
+            DependencyGraph::build_with_verified_boot_absence(&tree, dynamic, config, absent);
+        if cold_project.is_some() {
+            graph.apply_cold_config_projection(&tree);
+        }
+        graph
+    };
+    let graph = build_graph(
         (!dynamic_idx.is_empty()).then_some(&dynamic_idx),
         eff_cfg,
         &verified_boot_absence,
@@ -1087,13 +1186,20 @@ pub async fn execute_unified_run_with_empty_exit_code(
     // 1. Determine selected files (either via TIA impact analysis or full discovery).
     // Include ALL discovered test files when `!opts.tia` so files with 0 static `def test_*`
     // functions (e.g. inherited `unittest.TestCase` subclasses or `pytest_generate_tests`) are NEVER dropped!
-    let (mut discovered_paths, discovered_speculative_custom, unindexed_alias_targets) =
-        discover_test_paths_without_reread(
-            &project_root,
-            &resolved_targets,
-            &effective_discovery,
-            &tree,
-        );
+    let (
+        mut discovered_paths,
+        discovered_speculative_custom,
+        unindexed_alias_targets,
+        joint_collection,
+    ) = discover_test_paths_without_reread(
+        &project_root,
+        &resolved_targets,
+        &effective_discovery,
+        &tree,
+        &installed,
+        &run_cfg.python_exe,
+        &env_map,
+    );
     let file_selected = |file: &str| {
         resolved_targets.matches_file(file)
             && run_cfg
@@ -1121,7 +1227,16 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     .next()
                     .is_some()
             });
-        if include_module_fixtures
+        // Include declarations imported from helpers as well as decorators
+        // in the tests themselves. Use the already loaded source tree.
+        let has_worker_groups = tree.paths().iter().any(|path| {
+            path.ends_with(".py")
+                && tree.get(path).is_some_and(|bytes| {
+                    std::str::from_utf8(bytes).is_ok_and(|s| s.contains("xdist_group"))
+                })
+        });
+        if has_worker_groups
+            || include_module_fixtures
             || fixture_lifecycle::may_have_package_fixtures(&project_root, candidates())
         {
             let python =
@@ -1136,7 +1251,14 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 &python,
             )?;
             files.retain(|file| file_selected(&file.rel_path));
-            lifecycles.add_package_fixtures(&project_root, &files, &tree);
+            let groups = if has_worker_groups {
+                let mut search = effective_discovery.config.source_roots.clone();
+                search.extend_from_slice(&effective_discovery.extra_pythonpath);
+                worker_groups::collect_worker_groups(&project_root, &files, &search)
+            } else {
+                worker_groups::WorkerGroups::new()
+            };
+            lifecycles.add_package_fixtures(&project_root, &files, &tree, &groups);
             if include_module_fixtures {
                 lifecycles.add_module_fixtures(&files, &graph);
             }
@@ -1144,13 +1266,18 @@ pub async fn execute_unified_run_with_empty_exit_code(
         lifecycles
     };
     let (impact_opt, selected_files) = if opts.tia {
-        let precomputed_tia_diff = if ambient_changed {
-            Some(Err(
-                "ambient runtime environment changed or could not be verified".to_owned(),
-            ))
-        } else {
-            precomputed_tia_diff
-        };
+        let precomputed_tia_diff =
+            if joint_collection && !matches!(precomputed_tia_diff, Some(Err(_))) {
+                Some(Err(
+                    "pytest collection hook requires the complete selection".to_owned(),
+                ))
+            } else if ambient_changed && !matches!(precomputed_tia_diff, Some(Err(_))) {
+                Some(Err(
+                    "ambient runtime environment changed or could not be verified".to_owned(),
+                ))
+            } else {
+                precomputed_tia_diff
+            };
         let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) = match precomputed_tia_diff
         {
             Some(Ok(specs)) => {
@@ -1303,7 +1430,8 @@ pub async fn execute_unified_run_with_empty_exit_code(
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
-    let workspace = (graph.has_isolated_workspace() && !use_daemon).then_some(&pyrn_cfg);
+    let workspace = ((graph.has_isolated_workspace() || cold_project.is_some()) && !use_daemon)
+        .then_some(&pyrn_cfg);
     let auth_cfg_digest = compute_authoritative_config_digest(
         base_config_tree_opt.as_ref().unwrap_or(&tree),
         workspace,
@@ -1540,7 +1668,10 @@ pub async fn execute_unified_run_with_empty_exit_code(
     let mut key_by_base_nodeid: BTreeMap<String, TestCacheKeyRecord> = BTreeMap::new();
     let mut lifecycle_hit_records = Vec::new();
 
-    let mut cas_opt = if cas_env_fp_opt.is_some() {
+    // Running a subset changes session.items and can separate tests that
+    // share state through a group assigned during collection. Do not seed or
+    // use partial results even if the passing file appears independent.
+    let mut cas_opt = if cas_env_fp_opt.is_some() && !joint_collection {
         match open_cas_cache_recovering(&layout.cas_db_path) {
             Ok(cas) => Some(cas),
             Err(err) => {
@@ -1960,7 +2091,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             exec_cfg.reflect_symbol_lines = Some(BTreeMap::new());
         }
         if exec_cfg.trace {
-            extend_trace_plan(&mut exec_cfg, &graph, use_daemon);
+            extend_trace_plan(&mut exec_cfg, &graph, use_daemon, cold_project.is_some());
         }
         let can_stream_cold_live =
             emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
@@ -2520,12 +2651,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             {
                 let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
                 verified_boot_absence = verify_boot_absence(&project_root, &dynamic_idx);
-                let updated_graph = DependencyGraph::build_with_verified_boot_absence(
-                    &tree,
-                    Some(&dynamic_idx),
-                    re_cfg,
-                    &verified_boot_absence,
-                );
+                let updated_graph = build_graph(Some(&dynamic_idx), re_cfg, &verified_boot_absence);
                 let tracked_files: BTreeSet<String> = key_by_base_nodeid
                     .values()
                     .map(|rec| rec.file_path.clone())
@@ -2730,17 +2856,13 @@ pub async fn execute_unified_run_with_empty_exit_code(
                                 .or_insert_with(|| {
                                     let (lower_cfg, _) =
                                         base_graph_cfg.clone().effective_for_tier(lower_tier);
-                                    DependencyGraph::build(&tree, None, lower_cfg)
+                                    build_graph(None, lower_cfg, &BTreeSet::new())
                                 })
                         } else {
                             let (lower_cfg, _) =
                                 base_graph_cfg.clone().effective_for_tier(lower_tier);
-                            owned_graph = DependencyGraph::build_with_verified_boot_absence(
-                                &tree,
-                                dynamic_ref,
-                                lower_cfg,
-                                &verified_boot_absence,
-                            );
+                            owned_graph =
+                                build_graph(dynamic_ref, lower_cfg, &verified_boot_absence);
                             &owned_graph
                         };
 
@@ -2901,7 +3023,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
                             .or_insert_with(|| {
                                 let (lower_cfg, _) =
                                     base_graph_cfg.clone().effective_for_tier(lower_tier);
-                                DependencyGraph::build(&tree, None, lower_cfg)
+                                build_graph(None, lower_cfg, &BTreeSet::new())
                             })
                     };
 
@@ -3508,13 +3630,12 @@ fn hash_explicit_pytest_configs_with_auth_base(
                 hasher.update(&(loc.len() as u64).to_le_bytes());
                 hasher.update(loc.as_bytes());
             }
-            // Private group rows are already covered by the member keys.
-            // Keep explicit configs and every pytest setting byte-sensitive
-            // outside the opt-in workspace contract.
+            // Private group rows are covered by member keys. Other cold
+            // requests omit only offline tools from the ambient key.
             let bytes = if let Some(config) = workspace
                 && auto_cfg == auto_detect_canon.join("pyproject.toml")
             {
-                pyrn_core::workspace::pytest_config_projection(&bytes, config).unwrap_or(bytes)
+                pyrn_core::workspace::cold_config_projection(&bytes, config).unwrap_or(bytes)
             } else {
                 bytes
             };
@@ -4049,10 +4170,8 @@ fn compute_authoritative_config_digest(
                 // Git can store LF for a CRLF checkout. Normalize only PyRN's
                 // own parsed settings here. File dependency edges stay raw.
                 let projection = workspace.and_then(|config| match *rel {
-                    "pyproject.toml" => {
-                        pyrn_core::workspace::pytest_config_projection(bytes, config)
-                    }
-                    ".pyrn.toml" | "pyrn.toml" => Some(
+                    "pyproject.toml" => pyrn_core::workspace::cold_config_projection(bytes, config),
+                    ".pyrn.toml" | "pyrn.toml" if config.workspace.is_some() => Some(
                         std::str::from_utf8(bytes)
                             .ok()?
                             .replace("\r\n", "\n")
@@ -4198,8 +4317,8 @@ fn compute_cas_env_fingerprint(
         hasher.update(&(data.len() as u64).to_le_bytes());
         hasher.update(data);
     };
-    // Discard entries written before the post-run input stability check.
-    write_lp(&mut h, b"pyrn.cas-env.v5");
+    // Discard results seeded before callbacks and plugin inputs were tracked.
+    write_lp(&mut h, b"pyrn.cas-env.v6");
     // Invalidate passes/empty-collection records created before completion hooks
     // were finalized and excluded from caching, before attempting any lookup.
     write_lp(&mut h, b"pyrn.session-completion.v1");
@@ -4228,6 +4347,7 @@ type DiscoveredPathsWithProvenance = (
     BTreeSet<String>,
     BTreeSet<String>,
     BTreeMap<String, Option<String>>,
+    bool,
 );
 
 fn lexical_alias_context_impacted(
@@ -4288,14 +4408,47 @@ fn discover_test_paths_without_reread(
     resolved_targets: &ResolvedTargets,
     effective: &discovery::EffectiveDiscoveryConfig,
     tree: &InMemoryTree,
+    installed: &[(String, String)],
+    python: &str,
+    env: &BTreeMap<String, String>,
 ) -> DiscoveredPathsWithProvenance {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+    let mut plugins = effective.active_plugins.clone();
+    plugins.extend(
+        installed
+            .iter()
+            .filter(|(name, module)| {
+                !effective.disabled_plugins.contains(name)
+                    && !effective.disabled_plugins.contains(module)
+            })
+            .map(|(_, module)| module.clone()),
+    );
+    if let Some(explicit) = env_fp::env_get(env, "PYTEST_PLUGINS") {
+        plugins.extend(explicit.split(',').map(|p| p.trim().to_owned()));
+    }
+    let mut search = effective.config.source_roots.clone();
+    search.extend_from_slice(&effective.extra_pythonpath);
+    if !plugins.is_empty() {
+        search.extend(
+            env_fp::collect_python_plugin_search_dirs(
+                project_root,
+                Some(python),
+                &search,
+                env_fp::env_get(env, "PYTHONPATH"),
+                Some(env),
+            )
+            .into_iter()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+        );
+    }
     let (seen, spec_custom) = discovery::collect_matching_test_paths_with_provenance(
         &root_canon,
         resolved_targets,
         effective,
+        &plugins,
+        &search,
     );
     let mut paths = BTreeSet::new();
     let mut unindexed_alias_targets = BTreeMap::new();
@@ -4319,7 +4472,25 @@ fn discover_test_paths_without_reread(
         }
         paths.insert(norm_rel);
     }
-    (paths, spec_custom, unindexed_alias_targets)
+    let mut conftests = BTreeSet::new();
+    for path in &paths {
+        for parent in Path::new(path).ancestors().skip(1) {
+            if !conftests.insert(normalize_rel_path(
+                &parent.join("conftest.py").to_string_lossy(),
+            )) {
+                break;
+            }
+        }
+    }
+    let joint_collection =
+        discovery::collection_hooks::collection_scope(&root_canon, &conftests, &plugins, &search)
+            != discovery::collection_hooks::CollectionScope::Independent;
+    (
+        paths,
+        spec_custom,
+        unindexed_alias_targets,
+        joint_collection,
+    )
 }
 
 fn trace_graph_inputs_changed(
@@ -5379,7 +5550,11 @@ fn merge_traces_for_export(
     }
 }
 
-fn compute_project_fp_prefix(tree: &InMemoryTree, project: &PyrnConfig) -> String {
+fn compute_project_fp_prefix(
+    tree: &InMemoryTree,
+    project: &PyrnConfig,
+    cold_project: Option<&String>,
+) -> String {
     let mut roots = project.source_roots.clone();
     let has_src_init = tree.contains("src/__init__.py");
     let has_src_py = tree
@@ -5410,7 +5585,10 @@ fn compute_project_fp_prefix(tree: &InMemoryTree, project: &PyrnConfig) -> Strin
     ] {
         if let Some(h) = tree.raw_blob_hash(cfg_file) {
             let h = if cfg_file == "pyproject.toml" {
-                pyrn_core::workspace::project_hash(tree, project).unwrap_or(h)
+                cold_project
+                    .cloned()
+                    .or_else(|| pyrn_core::workspace::project_hash(tree, project))
+                    .unwrap_or(h)
             } else {
                 h
             };
@@ -6468,7 +6646,7 @@ fn merge_fallback_run_reports(
     let total_collected = results.len().saturating_add(missing);
     let mut passed = 0usize;
     let mut failed = 0usize;
-    let mut skipped = 0usize;
+    let mut skipped = pass2.collection_skips.len();
     let mut xfailed = 0usize;
     let mut xpassed = 0usize;
     let mut errors = 0usize;
@@ -6600,6 +6778,7 @@ fn merge_fallback_run_reports(
         coverage_reports: pass2.coverage_reports,
         coverage_threshold_error: pass2.coverage_threshold_error,
         collection_errors,
+        collection_skips: pass2.collection_skips,
         warnings: warnings.records,
         warnings_dropped: warnings.dropped,
         warnings_suppressed: warnings.suppressed,

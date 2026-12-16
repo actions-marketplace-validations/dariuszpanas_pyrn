@@ -18,7 +18,7 @@ use crate::discovery::{
     compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
     diff_changed_test_files, discover_test_files_with_config_root_and_cache,
     merge_explicit_allowlists, normalize_ignore_entries, resolve_effective_discovery_for_root,
-    resolve_targets, scan_daemon_repo_fingerprint, to_rel_posix,
+    resolve_run_targets, scan_daemon_repo_fingerprint, to_rel_posix,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -741,7 +741,6 @@ fn is_volatile_daemon_env_key(key: &str) -> bool {
         "TEMP",
         "TMPDIR",
         "PYTHONPYCACHEPREFIX",
-        "PYTHONDONTWRITEBYTECODE",
         "COVERAGE_FILE",
         "COV_CORE_SOURCE",
         "COV_CORE_CONFIG",
@@ -2364,11 +2363,13 @@ async fn execute_daemon_run_locked(
         &mut file_conftest_scopes,
     );
 
-    let worker_groups = crate::supervisor::worker_groups_for_run(
+    let (worker_groups, inventory_groups) = crate::supervisor::worker_groups_for_run(
         &rt.canon_root,
         &files,
         &conftest_pythonpath,
         &rt.spawn_spec.extra_pytest_args,
+        grouping.collection,
+        params.collect_only,
     );
     grouping.verify(&mut files, &rt.pool);
     let (mut queue, _, _) = AffinityWorkQueue::build_with_worker_groups(
@@ -2382,10 +2383,12 @@ async fn execute_daemon_run_locked(
         None,
         file_conftest_scopes,
         &worker_groups,
+        inventory_groups.as_ref(),
         allow_module_fixture_sharding,
         None,
     );
     queue.set_package_grouping(&files, &grouping);
+    queue.collection_nodeids = resolved_targets.explicit_nodeids_by_file.clone();
 
     if queue.remaining() == 0 {
         let mut rep = build_empty_cov_append_report(rt, discovery_ms);
@@ -3183,7 +3186,7 @@ async fn execute_via_daemon_inner(
     let _parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
     let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
-    let _ = resolve_targets(&cfg.project_root, &cfg.targets)?;
+    let _ = resolve_run_targets(&cfg.project_root, &cfg.targets)?;
     let effective_cov_sysmon = cfg.coverage_enabled();
 
     let cache = CacheLayout::prepare(

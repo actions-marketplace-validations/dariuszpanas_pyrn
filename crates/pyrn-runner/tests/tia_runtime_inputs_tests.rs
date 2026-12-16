@@ -73,6 +73,54 @@ async fn seed_and_check_reuse(opts: &UnifiedRunOptions, total: usize, hits: usiz
     }
 }
 
+#[tokio::test]
+async fn redefined_tests_count_once_and_never_hide_the_active_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let body = "def test_same(): assert True\n";
+    write(&root, "test_names.py", &body.repeat(2));
+    write(&root, "test_other.py", body);
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.cache = true;
+    opts.run.targets.push("test_names.py::test_same".into());
+    let selected = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(selected.tests_selected, 1);
+    assert_eq!(selected.tests_cached, 0);
+    assert_eq!(selected.passed, 1);
+
+    opts.run.targets.clear();
+    seed_and_check_reuse(&opts, 2, 1).await;
+    write(
+        &root,
+        "test_names.py",
+        &format!("{body}def test_same(): assert False\n"),
+    );
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(changed.exit_code, 1);
+    assert_eq!(changed.failed, 1);
+    assert_eq!(changed.results.len(), 2);
+    let repeated = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((repeated.failed, repeated.tests_cached), (1, 1));
+
+    // Static definitions can collide, but distinct runtime items must survive.
+    write(
+        &root,
+        "test_names.py",
+        &format!(
+            "{body}import pytest\n@pytest.mark.parametrize('x', [1,2])\ndef test_same(x): assert x\n"
+        ),
+    );
+    opts.run.targets.push("test_names.py::test_same".into());
+    let params = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((params.passed, params.tests_cached), (2, 0));
+    let ids: Vec<_> = params.results.iter().map(|r| r.nodeid.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["test_names.py::test_same[1]", "test_names.py::test_same[2]"]
+    );
+}
+
 // Exercise impact-only and combined against the original seed before a
 // cache-only run can update the stored traces with the changed inputs.
 async fn compare_failures(
@@ -904,6 +952,116 @@ def test_lookup():
 }
 
 #[tokio::test]
+async fn stdlib_callbacks_retain_inputs_on_native_and_python_cache_hits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root,
+        "settings.py",
+        r#"import os
+from functools import lru_cache
+
+@lru_cache
+def rank(name):
+    return os.getenv(name)
+
+token = object()
+@lru_cache
+def serialize(obj):
+    return os.getenv("DEMO_DEFAULT")
+
+values = {}
+def encode(obj):
+    key = "DEMO_JSON"
+    if key not in values:
+        values[key] = os.getenv(key)
+    return values[key]
+"#,
+    );
+    write(
+        &root,
+        "test_a.py",
+        r#"import heapq, itertools, json
+from settings import encode, rank, serialize, token
+
+def test_prime():
+    # Prime a plain dictionary and a native wrapper through stdlib frames.
+    assert json.dumps([object()], default=encode)
+    assert serialize(token)
+    assert heapq.nsmallest(1, ["DEMO_REVERSE"], key=rank)
+    groups = itertools.groupby(["DEMO_DELAY"], key=rank)
+    assert next(groups)
+    for key in ("DEMO_GROUP", "DEMO_BISECT", "DEMO_HEAP", "DEMO_REFERENCE"):
+        assert rank(key)
+"#,
+    );
+    write(
+        &root,
+        "test_b.py",
+        r#"import bisect, heapq, itertools, json
+from settings import encode, rank, serialize, token
+
+def test_bisect():
+    assert bisect.bisect_left(["DEMO_BISECT"], "m", key=rank) == 1
+def test_default():
+    assert json.dumps(token, default=serialize) == '"a"'
+def test_delay():
+    assert rank("DEMO_DELAY") == "a"
+def test_group():
+    assert [key for key, _ in itertools.groupby(["DEMO_GROUP"], key=rank)] == ["a"]
+def test_heap():
+    assert heapq.nlargest(1, ["DEMO_HEAP", "DEMO_REFERENCE"], key=rank) == ["DEMO_REFERENCE"]
+def test_json():
+    assert encode(None) == "a"
+def test_reverse():
+    assert rank("DEMO_REVERSE") == "a"
+"#,
+    );
+    write(
+        &root,
+        "test_c.py",
+        "import json\ndef test_stable(): assert json.dumps([1]) == '[1]'\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    let cases = [
+        ("DEMO_BISECT", "test_b.py::test_bisect"),
+        ("DEMO_DEFAULT", "test_b.py::test_default"),
+        ("DEMO_DELAY", "test_b.py::test_delay"),
+        ("DEMO_GROUP", "test_b.py::test_group"),
+        ("DEMO_HEAP", "test_b.py::test_heap"),
+        ("DEMO_JSON", "test_b.py::test_json"),
+        ("DEMO_REVERSE", "test_b.py::test_reverse"),
+    ];
+    opts.run
+        .env_overrides
+        .insert("DEMO_REFERENCE".into(), "m".into());
+    for (key, _) in cases {
+        opts.run.env_overrides.insert(key.into(), "a".into());
+    }
+    opts.trace_out = Some(tmp.path().join("baseline.json"));
+    seed_and_check_reuse(&opts, 9, 9).await;
+    let index = DynamicTraceIndex::load_json(&opts.trace_out.take().unwrap()).unwrap();
+    let traces = &index.by_base_nodeid;
+    for (key, test) in cases {
+        assert!(traces[test].env_vars_read.contains(key), "{test}");
+        assert!(!traces["test_c.py::test_stable"].env_vars_read.contains(key));
+        opts.run.env_overrides.insert(key.into(), "z".into());
+    }
+    let mut targeted = opts.clone();
+    targeted.cache = true;
+    targeted.run.targets.push("test_b.py".into());
+    let changed = execute_unified_run(&targeted).await.unwrap();
+    assert_eq!(
+        changed.report.failed,
+        cases.len(),
+        "{:?}",
+        changed.report.results
+    );
+    compare_failures(&opts, &cases.map(|(_, test)| test), 9, 8).await;
+}
+
+#[tokio::test]
 async fn cached_descriptors_keep_inputs_when_later_reads_have_no_call_event() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
@@ -1331,6 +1489,101 @@ async fn ignored_existence_checks_and_listings_cannot_replay_absence() {
 }
 
 #[tokio::test]
+async fn ignored_metadata_probes_in_tests_and_helpers_survive_a_clean_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", ".env\n*.flag\n");
+    write(&root, ".env", "ok");
+    write(&root, "tracked.txt", "ok");
+    write(&root, "old.flag", "");
+    write(
+        &root,
+        "helpers.py",
+        r#"from pathlib import Path
+def enabled(name): return Path(name + ".flag").exists()
+def size(name): return Path(name).stat().st_size
+def unrelated(): return True
+"#,
+    );
+    write(
+        &root,
+        "test_missing.py",
+        r#"from pathlib import Path
+def test_missing():
+    name = "new.flag"
+    assert not Path(name).exists()
+"#,
+    );
+    write(
+        &root,
+        "test_size.py",
+        "from pathlib import Path\ndef test_size(): assert Path('.env').stat().st_size == 2\n",
+    );
+    write(
+        &root,
+        "test_getsize.py",
+        "import os\ndef test_size(): assert os.path.getsize('.env') == 2\n",
+    );
+    write(
+        &root,
+        "test_helper_exists.py",
+        "from helpers import enabled\ndef test_present(): assert enabled('old')\n",
+    );
+    write(
+        &root,
+        "test_helper_stat.py",
+        "from helpers import size\ndef test_size(): assert size('.env') == 2\n",
+    );
+    write(
+        &root,
+        "test_other.py",
+        "from helpers import unrelated\ndef test_other(): assert unrelated()\n",
+    );
+    write(
+        &root,
+        "test_indexed.py",
+        "import os\ndef test_indexed(): assert os.path.getsize('tracked.txt') == 2\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.trace_out = Some(tmp.path().join("seed.json"));
+    seed_and_check_reuse(&opts, 7, 2).await;
+    write(&root, ".env", "longer");
+    write(&root, "new.flag", "");
+    fs::remove_file(root.join("old.flag")).unwrap();
+    let failures = [
+        "test_getsize.py::test_size",
+        "test_helper_exists.py::test_present",
+        "test_helper_stat.py::test_size",
+        "test_missing.py::test_missing",
+        "test_size.py::test_size",
+    ];
+    let trace = opts.trace_out.take().unwrap();
+    let tree = InMemoryTree::load_from_fs(&root).unwrap();
+    let plan_opts = PlanOptions {
+        explicit_changed: Some(Vec::new()),
+        ..PlanOptions::default()
+    };
+    // Without a trace, a dynamic read in the imported helper module can
+    // retain its other importers. The seed identifies the actual readers.
+    let cold = plan_python_tests(None, &tree, None, &plan_opts);
+    for id in failures {
+        assert!(cold.selected_nodeids.iter().any(|n| n == id), "{id}");
+    }
+    let index = DynamicTraceIndex::load_json(&trace).unwrap();
+    let seeded = plan_python_tests(None, &tree, Some(&index), &plan_opts);
+    assert_eq!(seeded.selected_nodeids, failures);
+    compare_failures(&opts, &failures, 7, 5).await;
+    opts.tia = true;
+    opts.trace_in = Some(trace);
+    let report = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (report.exit_code, report.tests_selected, report.failed),
+        (1, 5, 5)
+    );
+}
+
+#[tokio::test]
 async fn git_diff_considers_only_importable_sibling_roots() {
     for from_pytest_config in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
@@ -1368,6 +1621,434 @@ async fn git_diff_considers_only_importable_sibling_roots() {
         );
         assert!(out.cas_reads_bypassed);
     }
+}
+
+#[test]
+fn constructor_callbacks_keep_their_inputs_without_tainting_other_call_sites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    write(tmp.path(), "outside.txt", "value");
+    write(tmp.path(), "worker.py", pyrn_runner::EMBEDDED_WORKER_PY);
+    write(
+        tmp.path(),
+        "vendor.py",
+        r#"from functools import lru_cache
+import os
+
+def load():
+    with open(os.path.join(os.path.dirname(__file__), "outside.txt")) as data: return data.read()
+class Meta(type):
+    @lru_cache
+    def __call__(cls): return os.getenv("FACTORY")
+class Settings(metaclass=Meta): pass
+"#,
+    );
+    write(
+        &root,
+        "test_sites.py",
+        r#"from functools import lru_cache
+import os
+from vendor import Settings, load
+
+class Item:
+    @lru_cache
+    def __index__(self): return int(os.getenv("DEFERRED_INDEX", "3"))
+    @lru_cache
+    def __str__(self): return os.getenv("LOCAL_STR", "ok")
+item = Item()
+def deferred(): return range(item)
+def prime():
+    tmp = range(3)
+    return load()
+def prime_many():
+    tmp = list(range(3)), str(1), dict()
+    return load()
+def unrelated(): return list(range(3)), str(1), dict()
+def constant(): return 1
+def construct(): return Settings()
+def convert(): return str(item)
+"#,
+    );
+    let output = Command::new(options(tmp.path(), &root).run.python_exe)
+        .current_dir(tmp.path())
+        .args([
+            "-c",
+            r#"from pathlib import Path
+import sys
+import worker
+
+root = Path.cwd() / "repo"
+sys.path.insert(0, str(root))
+import test_sites
+m = worker._trace_support()
+tracer = m._WorkerTracer(root, "symbol")
+# The scratch directory and the worker's own directory are normally exempt.
+# Here both also contain the external package and its data file.
+tracer._benign_external_prefixes = ()
+def capture(name):
+    tracer._calls.reset_pending()
+    tracer._recent_code = None
+    tracer.active = cap = m._ActiveTestCapture(name, "test_sites.py", [], [], set(), 0)
+    getattr(test_sites, name)()
+    tracer._merge_collection_capture(cap)
+    tracer.active = None
+    return cap
+
+tracer.install()
+try:
+    # No previous external dispatch has armed the builtin-only caller.
+    for _ in range(2):
+        assert "DEFERRED_INDEX" in capture("deferred").env_vars_read
+    for name in ("prime", "prime_many"):
+        assert "dynamic:external_file_read" in capture(name).taint_reasons
+        clean = capture("unrelated")
+        assert "dynamic:external_file_read" not in clean.taint_reasons, clean
+        assert "dynamic:external_file_read" not in capture("constant").taint_reasons
+    # A cached metaclass or implicit protocol method can return the second
+    # value entirely from native code, bypassing another Python entry.
+    for name, key in (("construct", "FACTORY"), ("convert", "LOCAL_STR")):
+        for _ in range(2):
+            assert key in capture(name).env_vars_read
+        assert key not in capture("constant").env_vars_read
+finally:
+    tracer.uninstall()
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[tokio::test]
+async fn a_thread_rebinding_a_scalar_loop_to_a_cached_helper_cannot_hide_its_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        tmp.path(),
+        "packages/rankings.py",
+        r#"import os, sys, threading
+from functools import lru_cache
+
+@lru_cache
+def cached(n):
+    return os.getenv("DEMO_RANK")
+
+def rank(n):
+    return "a"
+
+def loop():
+    for n in range(2):
+        value = rank(n)
+    return value
+
+def synchronized_loop():
+    global rank
+    original = rank
+    ready = threading.Event()
+    done = threading.Event()
+    def replace():
+        global rank
+        if ready.wait(5):
+            rank = cached
+            done.set()
+
+    # Stop after the original helper returns, before the second lookup.
+    def first_return(*args):
+        ready.set()
+        assert done.wait(5)
+        thread.join()
+
+    mon = sys.monitoring
+    slot = next(i for i in range(6) if mon.get_tool(i) is None)
+    mon.use_tool_id(slot, "test-loop")
+    mon.register_callback(slot, mon.events.PY_RETURN, first_return)
+    mon.set_local_events(slot, original.__code__, mon.events.PY_RETURN)
+    thread = threading.Thread(target=replace)
+    thread.start()
+    try:
+        return loop()
+    finally:
+        thread.join()
+        rank = original
+        mon.set_local_events(slot, original.__code__, 0)
+        mon.register_callback(slot, mon.events.PY_RETURN, None)
+        mon.free_tool_id(slot)
+"#,
+    );
+    write(
+        &root,
+        "test_a.py",
+        "import rankings\ndef test_prime(): assert rankings.cached(1)\n",
+    );
+    write(
+        &root,
+        "test_b.py",
+        "import rankings\ndef test_loop(): assert rankings.synchronized_loop() == 'a'\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    opts.run
+        .env_overrides
+        .insert("DEMO_RANK".into(), "a".into());
+    seed_and_check_reuse(&opts, 2, 2).await;
+    opts.run
+        .env_overrides
+        .insert("DEMO_RANK".into(), "z".into());
+    opts.cache = true;
+    opts.run.targets.push("test_b.py".into());
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (changed.failed, changed.tests_cached),
+        (1, 0),
+        "{changed:?}"
+    );
+}
+
+#[tokio::test]
+async fn dependency_metadata_distinguishes_unused_names_and_test_outputs_from_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(tmp.path(), "artifact", "source");
+    write(
+        tmp.path(),
+        "packages/queries.py",
+        r#"import os
+
+def unused(value):
+    if False:
+        os.path.exists("not-used")
+    return len((value,)) == 1
+
+class Query:
+    path = os.sep
+    def exists(self):
+        return True
+
+def unrelated(q):
+    return len(q.path) == 1 and q.exists() and q.path == os.sep
+
+class Settings:
+    value = None
+    @property
+    def enabled(self):
+        if self.value is None:
+            self.value = os.getenv("DEMO_FEATURE")
+        if self.value == "off":
+            raise ValueError()
+        return True
+
+settings = Settings()
+
+def exists(path):
+    return os.path.exists(path)
+"#,
+    );
+    write(
+        &root,
+        "test_queries.py",
+        r#"from pathlib import Path
+import queries
+
+def test_unused(): assert queries.unused(1)
+def test_query(): assert queries.unrelated(queries.Query())
+def test_prime():
+    try: queries.settings.enabled
+    except ValueError: pass
+def test_property():
+    try: queries.settings.enabled
+    except ValueError: return
+    assert False, "expected disabled feature"
+def test_output(tmp_path):
+    path = tmp_path / "result"
+    path.write_text("ok", encoding="utf8")
+    assert queries.exists(path)
+def test_input(tmp_path):
+    assert not queries.exists(Path("../external"))
+def test_staged(tmp_path):
+    path = tmp_path / "staged"
+    path.hardlink_to("../artifact")
+    assert queries.exists(path)
+"#,
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    opts.run
+        .env_overrides
+        .insert("DEMO_FEATURE".into(), "off".into());
+    seed_and_check_reuse(&opts, 7, 5).await;
+    opts.run
+        .env_overrides
+        .insert("DEMO_FEATURE".into(), "on".into());
+    write(tmp.path(), "external", "now present");
+    fs::remove_file(tmp.path().join("artifact")).unwrap();
+    opts.cache = true;
+    let report = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((report.failed, report.tests_cached), (3, 3), "{report:?}");
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|r| { r.nodeid.ends_with("::test_staged") && r.outcome == TestOutcome::Failed })
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn project_native_windows_path_probe_observes_an_ignored_file_appearing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "flag\n");
+    write(
+        &root,
+        "test_native.py",
+        "from nt import _path_exists as probe\ndef test_flag(): assert not probe('flag')\n",
+    );
+    commit_baseline(&root);
+    let opts = options(tmp.path(), &root);
+    seed_and_check_reuse(&opts, 1, 0).await;
+    write(&root, "flag", "new");
+    compare_failures(&opts, &["test_native.py::test_flag"], 1, 1).await;
+}
+
+#[tokio::test]
+async fn native_type_checks_and_hash_keywords_can_dispatch_hidden_metadata_callbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "flag\n");
+    write(
+        tmp.path(),
+        "packages/feature.py",
+        r#"import os
+from hashlib import sha256
+
+class Check(type):
+    __instancecheck__ = os.stat
+    __subclasscheck__ = os.stat
+
+class Feature(metaclass=Check): pass
+
+class Source(type):
+    def __fspath__(cls): return "flag"
+
+class Resource(metaclass=Source): pass
+
+def instance(path):
+    try:
+        return os.stat("flag") if path is None else isinstance(path, Feature)
+    except FileNotFoundError:
+        return False
+
+def subclass(cls):
+    try:
+        return os.stat("flag") if cls is None else issubclass(cls, Feature)
+    except FileNotFoundError:
+        return False
+
+def digest(option):
+    try:
+        if option is None:
+            return os.stat("flag")
+        return sha256(b"", usedforsecurity=option)
+    except FileNotFoundError:
+        return False
+    except TypeError:
+        return True  # stat_result is not a bool
+"#,
+    );
+    write(
+        &root,
+        "test_feature.py",
+        r#"import feature
+from functools import partial
+
+class Option:
+    __bool__ = staticmethod(partial(feature.Check.__instancecheck__, "flag"))
+
+def test_instance(): assert not feature.instance("flag")
+def test_subclass(): assert not feature.subclass(feature.Resource)
+def test_digest(): assert not feature.digest(Option())
+def test_control(): assert True
+"#,
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").display().to_string(),
+    );
+    seed_and_check_reuse(&opts, 4, 1).await;
+    write(&root, "flag", "");
+    opts.cache = true;
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (changed.exit_code, changed.failed, changed.tests_cached),
+        (1, 3, 1),
+        "{changed:?}"
+    );
+    assert!(
+        changed
+            .results
+            .iter()
+            .any(|r| { r.nodeid.ends_with("::test_control") && r.outcome == TestOutcome::Cached })
+    );
+}
+
+#[tokio::test]
+async fn importing_a_config_class_keeps_only_executed_reflection_uncached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root,
+        "config.py",
+        r#"class Config(dict):
+    def from_mapping(self, values):
+        self.update(values)
+
+    def from_pyfile(self, filename):
+        with open(filename, "rb") as f:
+            exec(compile(f.read(), filename, "exec"), self)
+"#,
+    );
+    write(&root, "conftest.py", "from config import Config\n");
+    write(
+        &root,
+        "test_mapping.py",
+        r#"from config import Config
+
+def test_mapping():
+    config = Config()
+    config.from_mapping({"MODE": "dev"})
+    assert config["MODE"] == "dev"
+"#,
+    );
+    write(
+        &root,
+        "test_file.py",
+        r#"from config import Config
+
+def test_file():
+    config = Config()
+    config.from_pyfile("app.cfg")
+    assert config["MODE"] == "dev"
+"#,
+    );
+    write(&root, "test_other.py", "def test_other(): pass\n");
+    write(&root, ".gitignore", "app.cfg\n");
+    write(&root, "app.cfg", "MODE = 'dev'\n");
+    commit_baseline(&root);
+    let opts = options(tmp.path(), &root);
+    seed_and_check_reuse(&opts, 3, 2).await;
+    write(&root, "app.cfg", "MODE = 'prod'\n");
+    compare_failures(&opts, &["test_file.py::test_file"], 3, 1).await;
 }
 
 #[test]
@@ -1447,6 +2128,32 @@ class Globals(dict):
 custom = Globals(__name__="special")
 exec(compile("def work(path): return range(path)", str(root.parent / "special.py"), "exec"), custom)
 build = source(root.parent / "models.py", "models", "def work(**data): return data['value']")
+read_property = source(root.parent / "box.py", "box", """
+class Box:
+    value = 7
+    @property
+    def doubled(self):
+        return self.value * 2
+box = Box()
+def work():
+    return box.doubled
+""")
+digest = source(root.parent / "digests.py", "digests", """
+from hashlib import sha256
+def digest_series(n):
+    data = b"initial"
+    for _ in range(n):
+        data = sha256(data).digest()
+    return data
+work = digest_series
+""")
+hash_series = source(root / "hashes.py", "hashes", "def work(n): return digest(n)", digest=digest)
+replacement = source(root / "replacement.py", "replacement", """
+import os, hashlib
+def work(data):
+    os.getenv("DEMO_DIGEST_TARGET")
+    return hashlib.sha256(data)
+""")
 order = source(root.parent / "order.py", "order", "def work(path, **opts): [path].sort(**opts)")
 sort_by = source(root / "order.py", "sort_by", "def work(): order('.', key=probe)", order=order, probe=os.stat)
 
@@ -1486,6 +2193,20 @@ try:
     for i in range(256):
         assert build(value=i) == i
     assert len(frames) < 32, len(frames)
+    assert read_property() == 14
+    frames.clear()
+    for i in range(256):
+        assert read_property() == 14
+    assert len(frames) < 32, len(frames)
+    sha256 = digest.__globals__["sha256"]
+    if sha256.__module__ == "_hashlib":
+        hash_series(4)
+        frames.clear()
+        assert len(hash_series(256)) == 32
+        assert len(frames) < 32, len(frames)
+    digest.__globals__["sha256"] = replacement
+    hash_series(1)
+    assert "DEMO_DIGEST_TARGET" in tracer.active.env_vars_read
     assert released(Token())
     for helper in (rebind, other):
         assert not invoke(helper, None)
@@ -1517,6 +2238,33 @@ try:
         assert not invoke(helper, callback)
         assert mon.get_local_events(tracer.tool_id, helper.__code__) & mon.events.CALL
         assert "dynamic:external_file_read" in tracer.active.taint_reasons
+
+    # One native dispatch may replay many cached inputs. Walk its stack
+    # once, while retaining all values independently in each new test.
+    from functools import lru_cache
+    cached = source(root.parent / "wrap.py", "wrap", """
+@lru_cache(None)
+def work(key): return os.getenv(key)
+""", os=os, lru_cache=lru_cache)
+    prime = source(root / "keys.py", "keys", "def work(keys): return [cached(k) for k in keys]", cached=cached)
+    keys = ["DEMO_REPLAY_%d" % i for i in range(24)]
+    prime(keys)
+    pairs = {("env_vars_read", key) for key in keys}
+    assert pairs <= tracer._calls.wrapper_inputs, tracer._calls.wrapper_inputs
+    # Forwarding the key through **options means the tracer cannot see
+    # which retained wrapper is invoked, even on a hit.
+    pick = source(root.parent / "choose.py", "choose", """
+def work(key, options): return min([key], **options)
+""")
+    choose = source(root / "picker.py", "picker", """
+def work(key): return pick(key, {"key": cached})
+""", pick=pick, cached=cached)
+    for i in range(2):
+        tracer.active = m._ActiveTestCapture("hit", "picker.py", [], [], set(), 0)
+        frames.clear()
+        assert choose(keys[i]) == keys[i]
+        assert set(keys) <= tracer.active.env_vars_read
+        assert len(frames) < len(keys), len(frames)
 finally:
     tracer.uninstall()
 "#,
@@ -1635,12 +2383,87 @@ def pytest_configure(config):
     for trace in standalone.by_base_nodeid.values() {
         assert!(trace.env_vars_read.contains("DEMO_MODE"));
         assert!(trace.taint_reasons.contains("dynamic:external_file_read"));
+        assert!(
+            !trace
+                .taint_reasons
+                .contains("dynamic:opaque_native_import_callback")
+        );
     }
     seed_and_check_reuse(&opts, 2, 0).await;
     write(tmp.path(), "settings.txt", "bad");
     let changed = execute_unified_run(&opts).await.unwrap().report;
     assert_eq!(changed.failed, 1, "{:?}", changed.results);
     assert_eq!(changed.tests_cached, 0);
+}
+
+#[tokio::test]
+async fn opaque_native_import_callbacks_are_distinct_from_observed_file_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, "pytest.ini", "[pytest]\n");
+    write(&root, ".gitignore", "flag\n");
+    write(&root, "conftest.py", "import codec_helper\n");
+    write(
+        &root,
+        "test_codec.py",
+        "import codec_helper\ndef test_codec(): assert codec_helper.ok\n",
+    );
+    // These imports and the first dumps call mirror a template engine's
+    // bytecode header. CALL exposes only the first argument to the tracer.
+    let header = "import os, pickle, stat\nmagic = pickle.dumps(42, 2)\n";
+    write(
+        tmp.path(),
+        "packages/codec_helper.py",
+        &format!("{header}ok = bool(magic)\n"),
+    );
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").display().to_string(),
+    );
+    let standalone = trace_with_installed_plugins(tmp.path(), &opts);
+    let worker = tmp.path().join("worker.json");
+    opts.trace_out = Some(worker.clone());
+    seed_and_check_reuse(&opts, 1, 0).await;
+    for index in [standalone, DynamicTraceIndex::load_json(&worker).unwrap()] {
+        let reasons = &index.by_base_nodeid["test_codec.py::test_codec"].taint_reasons;
+        assert!(
+            reasons.contains("dynamic:external_file_read"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.contains("dynamic:opaque_native_import_callback"),
+            "{reasons:?}"
+        );
+    }
+
+    // Identical first argument, but a native special method observes a file
+    // without a Python function entry at the point of the hidden callback.
+    write(
+        tmp.path(),
+        "packages/codec_helper.py",
+        r#"import os, pickle, stat
+from functools import partial
+class Option:
+    __bool__ = staticmethod(partial(os.stat, "flag"))
+try:
+    pickle.dumps(42, 2, fix_imports=Option())
+except FileNotFoundError:
+    ok = True
+except TypeError:
+    ok = False  # stat_result is not a bool
+"#,
+    );
+    opts.trace_out = None;
+    seed_and_check_reuse(&opts, 1, 0).await;
+    write(&root, "flag", "");
+    opts.cache = true;
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (changed.failed, changed.tests_cached),
+        (1, 0),
+        "{changed:?}"
+    );
 }
 
 #[tokio::test]

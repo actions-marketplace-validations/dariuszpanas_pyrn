@@ -275,6 +275,7 @@ class _WorkerPlugin:
         self.deselected_by_file: dict[str, int] = {}
         self.deselected_nodeids: list[str] = []
         self.collection_errors: list[str] = []
+        self.collection_skips: dict[str, str] = {}
         self.collected_modules: set[str] = set()
         self.any_non_module_collect_skipped: bool = False
         self._collectors_by_nodeid: dict[str, list[Any]] = {}
@@ -371,6 +372,7 @@ class _WorkerPlugin:
         self.deselected_by_file = {}
         self.deselected_nodeids = []
         self.collection_errors = []
+        self.collection_skips = {}
         self.collected_modules = set()
         self.any_non_module_collect_skipped = False
         self._collectors_by_nodeid = {}
@@ -510,7 +512,9 @@ class _WorkerPlugin:
 
     def pytest_collectreport(self, report: Any) -> None:
         if report.failed:
-            self.collection_errors.append(str(report.longrepr))
+            nid = getattr(report, "nodeid", None)
+            path = nid.partition("::")[0] if isinstance(nid, str) else ""
+            self.collection_errors.append(f"{path}: {report.longrepr}" if path else str(report.longrepr))
             return
         nid = getattr(report, "nodeid", None)
         stack = self._collectors_by_nodeid.get(nid) if isinstance(nid, str) else None
@@ -519,6 +523,10 @@ class _WorkerPlugin:
         if is_plain_mod:
             start, self._reflection_start = self._reflection_start, None
         if getattr(report, "skipped", False):
+            if isinstance(nid, str) and nid:
+                self.collection_skips[nid] = _format_skip_or_xfail_reason(
+                    report, is_xfail=False
+                ) or "Skipped during collection"
             if not is_plain_mod:
                 self.any_non_module_collect_skipped = True
             return
@@ -1108,6 +1116,10 @@ def _class_group_safe_to_split(grp: list[Any]) -> bool:
                 return False
     # Guard against any class-scoped fixture used by items in this class.
     for it in grp:
+        # Parametrization may override scope without changing FixtureDef.
+        scopes = getattr(getattr(it, "callspec", None), "_arg2scope", {})
+        if any(getattr(scope, "value", scope) == "class" for scope in scopes.values()):
+            return False
         fi = getattr(it, "_fixtureinfo", None)
         name2defs = getattr(fi, "name2fixturedefs", None) if fi is not None else None
         if not name2defs:
@@ -1116,6 +1128,52 @@ def _class_group_safe_to_split(grp: list[Any]) -> bool:
             if defs and getattr(defs[-1], "scope", None) == "class":
                 return False
     return True
+
+
+def _inventory_shard(
+    items: list[Any],
+    paths: list[str],
+    positions: list[int],
+    index: int,
+    root: str,
+    root_lower: str,
+) -> tuple[list[Any], str]:
+    """Honor groups added by hooks, even through an imported helper."""
+    import hashlib
+
+    owners = dict(zip(paths, positions, strict=True))
+    # Coalesce whole shards to preserve any static marker and fixture affinity.
+    # Always elect the lowest owner so hook iteration order cannot change it.
+    parents = list(range(max(positions) + 1))
+
+    def leader(owner: int) -> int:
+        while parents[owner] != owner:
+            parents[owner] = parents[parents[owner]]
+            owner = parents[owner]
+        return owner
+
+    first: dict[str, int] = {}
+    proposed = []
+    for item in items:
+        rel = _normalize_repo_rel(getattr(item, "path", None), root, root_lower)
+        # Synthetic items without a source path get exactly one owner.
+        owner = owners.get(rel) if rel is not None else None
+        if owner is None:
+            owner = owners.get(item.nodeid.partition("::")[0], 0)
+        proposed.append(owner)
+        for mark in item.iter_markers("xdist_group"):
+            group = mark.args[0] if mark.args else mark.kwargs.get("name", "default")
+            other = first.setdefault(str(group), owner)
+            a, b = leader(owner), leader(other)
+            parents[max(a, b)] = min(a, b)
+
+    # A process-dependent hook can remove precisely the item its worker owns.
+    # Compare the multiset before dropping items destined for other shards.
+    assignments = [(leader(owner), it.nodeid) for it, owner in zip(items, proposed, strict=True)]
+    digest = hashlib.sha256(
+        json.dumps(sorted(assignments), separators=(",", ":")).encode()
+    ).hexdigest()
+    return [it for it, (owner, _) in zip(items, assignments, strict=True) if owner == index], digest
 
 
 def _select_shard(
@@ -1147,10 +1205,13 @@ def _select_shard(
     if len(groups) < shard_total:
         if all(getattr(it, "cls", None) is None for it in items):
             return [it for idx, it in enumerate(items) if idx % shard_total == shard_index]
-        n = len(items)
-        start = (n * shard_index) // shard_total
-        end = (n * (shard_index + 1)) // shard_total
-        return items[start:end]
+        # A decorator can attach class hooks after Rust source discovery.
+        # Preserve even a lone class when it owns a shared lifetime.
+        if all(_class_group_safe_to_split(grp) for grp in groups):
+            n = len(items)
+            start = (n * shard_index) // shard_total
+            end = (n * (shard_index + 1)) // shard_total
+            return items[start:end]
 
     # Split oversized stateless groups (e.g. a 60-method `TestHuge` mixed with small classes)
     # into balanced contiguous chunks <= ceil(len(items) / shard_total) before LPT bin-packing

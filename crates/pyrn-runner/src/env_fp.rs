@@ -2582,7 +2582,8 @@ fn hash_site_dir(
     repo_index.possible_startup_customization |= top_entries.iter().any(|(name, _)| {
         is_startup_module_name(name)
             // Native extensions take precedence over a same-name finder source.
-            || (name.starts_with("__editable___") && is_native_shared_lib(&name.to_ascii_lowercase()))
+            || ((name.starts_with("__editable___") || name.starts_with("_editable_impl_"))
+                && is_native_shared_lib(&name.to_ascii_lowercase()))
     });
 
     // Pass 1: Process `*.dist-info` / `*.egg-info` `direct_url.json` first so editable install
@@ -2983,28 +2984,39 @@ fn walk_site_dir_sequential(site_dir: &Path) -> Option<SiteWalkOutput> {
 type FileDigest = (u64, [u8; 32]);
 
 #[cfg(windows)]
-fn windows_file_stats<T: Send>(
+fn windows_stamp_candidates(
     items: &[PendingContentHash],
     now_ns: i128,
-    verify: impl Fn(usize, FileStat, crate::windows_stat::PinnedFile<'_>) -> Option<T> + Sync,
-) -> HashMap<usize, T> {
-    use crate::windows_stat;
-    use rayon::prelude::*;
-
-    // Share volume checks across siblings. Open only the requested files,
-    // including small packages with just one Python module.
+) -> HashMap<&Path, Vec<usize>> {
+    // Decide before loading a previous table, even one produced with a
+    // lower threshold. Only eligible siblings share a volume check.
     let mut dirs: HashMap<&Path, Vec<usize>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         if let Some(st) = item.stat
-            && st.size >= windows_stat::MIN_SIZE
+            && st.size >= crate::windows_stat::MIN_SIZE
             && is_timestamp_cacheable(st.mtime_ns, now_ns)
             && let Some(dir) = item.path.parent()
         {
             dirs.entry(dir).or_default().push(idx);
         }
     }
+    dirs
+}
+
+#[cfg(windows)]
+fn windows_file_stats<T: Send>(
+    items: &[PendingContentHash],
+    dirs: HashMap<&Path, Vec<usize>>,
+    root: &Path,
+    now_ns: i128,
+    verify: impl Fn(usize, FileStat, crate::windows_stat::PinnedFile<'_>) -> Option<T> + Sync,
+) -> HashMap<usize, T> {
+    use crate::windows_stat;
+    use rayon::prelude::*;
+
+    let scan = windows_stat::ScanVolume::new(root);
     let visit = |(parent, indices): (&Path, Vec<usize>)| {
-        let Some(volume) = pyrn_win32::fixed_ntfs_volume(parent) else {
+        let Some(volume) = scan.for_directory(parent) else {
             return Vec::new();
         };
         let check = |idx: usize| {
@@ -3062,6 +3074,12 @@ fn hash_files_parallel_cached(
     if !HAS_PERSISTENT_STAT_CACHE || cache_ctx.cache_dir.is_none() {
         return hash_items_parallel_uncached(items, normalizer, |item| item);
     }
+    #[cfg(windows)]
+    let dirs = windows_stamp_candidates(items, cache_ctx.now_ns);
+    #[cfg(windows)]
+    if dirs.is_empty() {
+        return hash_items_parallel_uncached(items, normalizer, |item| item);
+    }
     let norm_tag_if_normalized = normalizer.cache_tag();
     let cache_file_opt = cache_ctx.cache_file_for(cache_kind, cache_root);
     let prev_map = cache_file_opt
@@ -3086,15 +3104,21 @@ fn hash_files_parallel_cached(
             .then_some((cached.digest_len, cached.digest))
     };
     #[cfg(windows)]
-    let stamps = windows_file_stats(items, cache_ctx.now_ns, |idx, st, node| {
-        if let Some(digest) = lookup(idx, st) {
-            return Some((st, digest, true));
-        }
-        let digest = node.read_stable(|file| {
-            hash_open_file(file, items[idx].normalize_text, normalizer, &mut [0; 65536])
-        })?;
-        Some((st, digest, false))
-    });
+    let stamps = windows_file_stats(
+        items,
+        dirs,
+        cache_root,
+        cache_ctx.now_ns,
+        |idx, st, node| {
+            if let Some(digest) = lookup(idx, st) {
+                return Some((st, digest, true));
+            }
+            let digest = node.read_stable(|file| {
+                hash_open_file(file, items[idx].normalize_text, normalizer, &mut [0; 65536])
+            })?;
+            Some((st, digest, false))
+        },
+    );
     #[cfg(windows)]
     if stamps.is_empty() {
         return hash_items_parallel_uncached(items, normalizer, |item| item);
@@ -4271,7 +4295,7 @@ fn env_is_non_empty(env_map: &BTreeMap<String, String>, key: &str) -> bool {
     env_get(env_map, key).is_some_and(|v| !v.is_empty())
 }
 
-fn write_lp(hasher: &mut blake3::Hasher, data: &[u8]) {
+pub(crate) fn write_lp(hasher: &mut blake3::Hasher, data: &[u8]) {
     write_u64(hasher, data.len() as u64);
     hasher.update(data);
 }
@@ -5457,6 +5481,34 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_stat_cache_skips_the_previous_table_for_small_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut ctx = StatCacheContext::new(Some(root));
+        ctx.now_ns += 10_000_000_000;
+        let table = ctx.cache_file_for("test", root).unwrap();
+        fs::write(&table, serialize_stat_cache_bytes(&HashMap::new()).unwrap()).unwrap();
+        let path = root.join("module.py");
+        let contents = vec![b'a'; 8192];
+        fs::write(&path, &contents).unwrap();
+        let item = PendingContentHash {
+            rel: "module.py".into(),
+            stat: file_stat_from_metadata(&fs::metadata(&path).unwrap()),
+            path,
+            normalize_text: false,
+        };
+        let normalizer = PortableNormalizer::new(&[], &[], &[]);
+        let hashes = hash_files_parallel_cached(&[item], &normalizer, &ctx, "test", root).unwrap();
+        assert_eq!(hashes, [(8192, *blake3::hash(&contents).as_bytes())]);
+        assert!(
+            !MEM_STAT_CACHE
+                .get()
+                .is_some_and(|cache| cache.lock().unwrap().contains_key(&table))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_stat_cache_reuses_aged_ntfs_files_and_rejects_restored_mtimes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -5464,7 +5516,8 @@ mod tests {
             ("tiny.py", 64),
             ("small.py", 2048),
             ("medium.py", 8192),
-            ("large.py", 65536),
+            ("below.py", 65535),
+            ("eligible.py", 65536),
             ("library.dll", 1048576),
         ];
         for (name, size) in modules {
@@ -5487,9 +5540,12 @@ mod tests {
         let cache = root.join("cache");
         let mut ctx = StatCacheContext::new(Some(&cache));
         let normalizer = PortableNormalizer::new(&[], &[], &[]);
-        assert!(windows_file_stats(&items(), ctx.now_ns, |_, st, _| Some(st)).is_empty());
+        assert!(windows_stamp_candidates(&items(), ctx.now_ns).is_empty());
         // Advance the clock past the recency guard without sleeping in CI.
         ctx.now_ns += 10_000_000_000;
+        let pending = items();
+        assert!(windows_stamp_candidates(&pending[..4], ctx.now_ns).is_empty());
+        assert_eq!(windows_stamp_candidates(&pending, ctx.now_ns)[root], [4, 5]);
         let hash = || {
             WINDOWS_STAT_HITS.set(0);
             hash_files_parallel_cached(&items(), &normalizer, &ctx, "test", root).unwrap()
@@ -5498,11 +5554,10 @@ mod tests {
         assert_eq!(WINDOWS_STAT_HITS.get(), 0);
         let table = load_stat_cache(&ctx.cache_file_for("test", root).unwrap());
         let ntfs = pyrn_win32::fixed_ntfs_volume(root).is_some();
-        let expected = if ntfs { modules.len() - 1 } else { 0 };
+        let expected = if ntfs { 2 } else { 0 };
         assert_eq!(table.len(), expected);
         if ntfs {
-            assert!(!table.contains_key("tiny.py"));
-            for (index, &(name, _)) in modules.iter().enumerate().skip(1) {
+            for (index, &(name, _)) in modules.iter().enumerate().skip(4) {
                 assert_eq!(table[name].digest, before[index].1);
             }
         }
@@ -5879,6 +5934,115 @@ def install():
         assert!(opaque(&source.replace("widget", "pluggy")));
         write_file(&info.join("WHEEL"), b"Generator: different\n");
         assert!(opaque(&source));
+    }
+
+    #[test]
+    fn hatch_exact_requires_checkout_mappings_and_verified_redirector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        write_file(&repo.join("src/widget/__init__.py"), b"VALUE = 42\n");
+        let repo = clean_canonical_path(fs::canonicalize(repo).unwrap());
+        let (exe, site) = create_mock_venv(
+            &tmp.path().join("venv"),
+            &tmp.path().join("base"),
+            &repo,
+            false,
+            "3.12.8",
+        );
+        fs::remove_file(site.join("_editable_proj.pth")).unwrap();
+        let info = site.join("myproj-0.1.0.dist-info");
+        write_file(&info.join("WHEEL"), b"Generator: hatchling 1.33.0\n");
+        write_file(
+            &site.join("_editable_impl_myproj.pth"),
+            b"import _editable_impl_myproj\n",
+        );
+        let package = site.join("editables/__init__.py");
+        let helper = site.join("editables/redirector.py");
+        write_file(
+            &package,
+            br#"from typing import Tuple
+__version__ = '0.6'
+__all__ = ('EditableProject', '__version__')
+class EditableException(Exception):
+    pass
+class EditableProject:
+    def __init__(self, files: Tuple[str, str]):
+        self.files = files
+    @property
+    def map_method(self) -> str:
+        return self._method
+"#,
+        );
+        let redirector = r#"import sys
+import importlib.abc
+class RedirectingFinder(importlib.abc.MetaPathFinder):
+    _redirections = {}
+    @classmethod
+    def install(cls):
+        if cls not in sys.meta_path:
+            sys.meta_path.append(cls)
+    @classmethod
+    def map_module(cls, name, path):
+        cls._redirections[name] = path
+"#;
+        write_file(&helper, redirector.as_bytes());
+        let source = format!(
+            "from editables.redirector import RedirectingFinder as F\nF.install()\nF.map_module('widget', {:?})\n",
+            repo.join("src/widget/__init__.py")
+        );
+        let check = |code: &str| {
+            write_file(&site.join("_editable_impl_myproj.py"), code.as_bytes());
+            compute_interpreter_fingerprint(
+                &repo,
+                &exe.to_string_lossy(),
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let before = check(&source);
+        assert!(!before.opaque_startup);
+        write_file(&repo.join("README.md"), b"docs only");
+        assert_eq!(
+            check(&source).interpreter.fingerprint,
+            before.interpreter.fingerprint
+        );
+        for altered in [
+            source.replace("'widget'", "'alias'"),
+            source.replace("__init__.py", "alternate.py"),
+            source.replace("F.install()", "F.install(); open('README.md')"),
+            source.replace("editables.redirector", "other.redirector"),
+        ] {
+            let changed = check(&altered);
+            assert!(changed.opaque_startup, "{altered}");
+            assert_ne!(
+                changed.interpreter.fingerprint,
+                before.interpreter.fingerprint
+            );
+        }
+        write_file(
+            &helper,
+            format!("{redirector}open('README.md')\n").as_bytes(),
+        );
+        assert!(check(&source).opaque_startup);
+        write_file(&helper, redirector.replace("= path", "= name").as_bytes());
+        assert!(check(&source).opaque_startup);
+        write_file(&helper, redirector.as_bytes());
+        for init in [
+            "import os\nos.getenv('MODE')\n",
+            "class EditableProject:\n    def __class_getitem__(cls, name): return open(name).read()\n__version__ = EditableProject['mode.txt']\n",
+            "class EditableProject:\n    pass\n__version__ = EditableProject['mode.txt']\n",
+            "class EditableProject:\n    pass\ndef build(arg: EditableProject['mode.txt']): pass\n",
+            "class EditableProject:\n    def __init_subclass__(cls): open('mode.txt')\nclass EditableException(EditableProject): pass\n",
+        ] {
+            write_file(&package, init.as_bytes());
+            assert!(check(&source).opaque_startup, "{init}");
+        }
+        write_file(&package, b"");
+        write_file(&info.join("WHEEL"), b"Generator: other\n");
+        assert!(check(&source).opaque_startup);
     }
 
     #[test]
