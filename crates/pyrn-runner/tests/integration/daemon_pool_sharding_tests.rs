@@ -306,7 +306,8 @@ async fn warm_daemon_tracks_hook_bearing_conftests_per_worker_without_cross_tree
 
     // `tests/api/conftest.py` and `tests/cli/conftest.py` register global `pytest_runtest_setup`
     // hooks that mutate process-global env; if both ever loaded into the same worker session,
-    // one hook would overwrite/contaminate the other!
+    // one hook would overwrite/contaminate the other. Balance the environment
+    // changes after each item. A dirty process must be retired between requests.
     fs::write(
         repo.join("tests/api/conftest.py"),
         r#"import os
@@ -315,6 +316,9 @@ def pytest_runtest_setup(item):
     prev = os.environ.get("HOOK_ACTIVE_TREE")
     assert prev in (None, "api"), f"cli hook leaked into api worker: {prev}"
     os.environ["HOOK_ACTIVE_TREE"] = "api"
+
+def pytest_runtest_teardown(item):
+    assert os.environ.pop("HOOK_ACTIVE_TREE") == "api"
 "#,
     )
     .unwrap();
@@ -326,6 +330,9 @@ def pytest_runtest_setup(item):
     prev = os.environ.get("HOOK_ACTIVE_TREE")
     assert prev in (None, "cli"), f"api hook leaked into cli worker: {prev}"
     os.environ["HOOK_ACTIVE_TREE"] = "cli"
+
+def pytest_runtest_teardown(item):
+    assert os.environ.pop("HOOK_ACTIVE_TREE") == "cli"
 "#,
     )
     .unwrap();
@@ -1344,7 +1351,7 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
     fs::create_dir_all(old_site.join("_pytest")).unwrap();
     fs::write(
         old_site.join("_pytest/_version.py"),
-        "__version__ = version = '8.3.4'\n__version_tuple__ = version_tuple = (8, 3, 4)\n",
+        "__version__ = version = '8.4.2'\n__version_tuple__ = version_tuple = (8, 4, 2)\n",
     )
     .unwrap();
 
@@ -1358,10 +1365,19 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
     .unwrap();
     assert_eq!(files.len(), 1);
 
-    // Real test Python is pytest 9.2+ -> pure-fixture subdir conftest is isolated (`empty` non_isolated_conftests).
-    assert!(detect_pytest_supports_isolated_subdir_conftests(
-        &repo, &python, None, None
-    ));
+    // Compare the detector with the selected runtime, including pytest 8.4.
+    let actual = std::process::Command::new(&python)
+        .args([
+            "-c",
+            "import pytest; print(pytest.version_tuple[:2] >= (9, 2))",
+        ])
+        .output()
+        .unwrap();
+    assert!(actual.status.success());
+    assert_eq!(
+        detect_pytest_supports_isolated_subdir_conftests(&repo, &python, None, None),
+        String::from_utf8_lossy(&actual.stdout).trim() == "True"
+    );
     let scopes_92 = collect_file_conftest_scopes(&repo, &files, true, &[]);
     assert!(
         scopes_92["tests/sub_a/test_sample.py"]
@@ -1369,7 +1385,7 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
             .is_empty()
     );
 
-    // Overriding `PYTHONPATH` with a pytest 8.3 `_pytest/_version.py` fails closed -> tracked per worker!
+    // Overriding `PYTHONPATH` with a pytest 8.4 `_pytest/_version.py` fails closed -> tracked per worker!
     let old_site_str = old_site.to_string_lossy().into_owned();
     assert!(!detect_pytest_supports_isolated_subdir_conftests(
         &repo,

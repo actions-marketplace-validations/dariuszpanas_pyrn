@@ -328,18 +328,12 @@ fn compute_migrations_hash_covers_models_packages_sql_root_settings_and_pytest_t
     }
 }
 
-#[tokio::test]
-async fn django_setup_and_user_model_in_package_conftest_keep_sqlite_workers_parallel() {
-    let Some(python) = django_python() else {
-        return;
-    };
-    let repo = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let tests = repo.path().join("tests");
+fn write_memory_auth_project(root: &Path) -> PathBuf {
+    let tests = root.join("tests");
     fs::create_dir(&tests).unwrap();
     fs::write(tests.join("__init__.py"), "").unwrap();
     fs::write(
-        repo.path().join("pytest.ini"),
+        root.join("pytest.ini"),
         "[pytest]\nDJANGO_SETTINGS_MODULE = tests.settings\n",
     )
     .unwrap();
@@ -351,6 +345,98 @@ DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memor
 "#,
     )
     .unwrap();
+    tests
+}
+
+#[tokio::test]
+async fn session_seed_survives_sqlite_units_but_test_writes_do_not() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tests = write_memory_auth_project(repo.path());
+    fs::write(
+        tests.join("conftest.py"),
+        r#"import pytest
+from django.contrib.auth import get_user_model
+
+@pytest.fixture(scope="session")
+def django_db_setup(django_db_setup, django_db_blocker):
+    users = get_user_model().objects
+    with django_db_blocker.unblock():
+        assert not users.exists()  # No previous worker's seed in the shared template.
+        users.create(username="session")
+    expected = ["session"]
+    yield expected
+    with django_db_blocker.unblock():
+        assert list(users.values_list("username", flat=True)) == expected
+"#,
+    )
+    .unwrap();
+    let rollback = r#"import pytest
+
+@pytest.mark.django_db
+def test_seed_and_rollback(django_user_model):
+    users = django_user_model.objects
+    assert users.get().username == "session"
+    users.create(username="test-only")
+
+@pytest.mark.django_db
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the session seed is present")
+def test_empty_db_must_not_pass(django_user_model):
+    assert not django_user_model.objects.exists()
+"#;
+    let flush = r#"import pytest
+
+@pytest.mark.django_db(transaction=True)
+def test_flush(django_db_setup, django_user_model):
+    users = django_user_model.objects
+    assert list(users.values_list("username", flat=True)) == django_db_setup
+    users.create(username="test-only")
+    django_db_setup.clear()  # TransactionTestCase flushes even session rows.
+"#;
+    let config = RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.path().to_path_buf()),
+        sqlite_template: true,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    };
+    // A fresh worker must clone only migrations, never the previous worker's seed.
+    for (source, expected_hits, expected_xfails) in
+        [(rollback, 0, 2), (rollback, 1, 2), (flush, 1, 0)]
+    {
+        for idx in 0..2 {
+            fs::write(tests.join(format!("test_users_{idx}.py")), source).unwrap();
+        }
+        let pytest = Command::new(&config.python_exe)
+            .args(["-m", "pytest", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(pytest.status.success(), "plain pytest: {pytest:?}");
+        let report = execute_cold_run(&config).await.unwrap();
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(report.passed, 2, "{report:?}");
+        assert_eq!(report.xfailed, expected_xfails, "{report:?}");
+        assert_eq!(report.worker_stats[0].units_run, 2, "{report:?}");
+        assert_eq!(report.worker_restarts, 0, "{report:?}");
+        assert_eq!(report.db_template_hits, expected_hits, "{report:?}");
+    }
+}
+
+#[tokio::test]
+async fn django_setup_and_user_model_in_package_conftest_keep_sqlite_workers_parallel() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tests = write_memory_auth_project(repo.path());
     fs::write(
         tests.join("conftest.py"),
         r#"import django
@@ -457,7 +543,7 @@ sys.modules["tests.conftest"].shared = shared
 }
 
 #[tokio::test]
-async fn child_package_fixtures_do_not_authorize_late_parent_setup_on_rerun() {
+async fn late_parent_package_setup_keeps_child_packages_together_on_rerun() {
     let Some(python) = django_python() else {
         return;
     };
@@ -483,7 +569,8 @@ def local_setup():
         .unwrap();
         fs::write(child.join("test_local.py"), "def test_local(): pass\n").unwrap();
         // A module-level generation hook runs during collection, after the
-        // workers have reported startup fixtures and received separate units.
+        // workers have reported startup fixtures. Both modules target a
+        // parent. Give the registrations distinct names to avoid shadowing.
         fs::write(
             child.join("test_late.py"),
             r#"import pytest
@@ -491,8 +578,10 @@ from pathlib import Path
 
 def pytest_generate_tests(metafunc):
     parent = metafunc.definition.getparent(pytest.Package).parent
-    def shared():
+    def shared(request):
+        assert request.scope == "package"
         Path(__file__).parents[1].joinpath("parent_ran").touch()
+        return request.node.nodeid
     promote = Path(__file__).parent.name == "b"
     scope = "function" if promote else "package"
     if hasattr(pytest, "register_fixture"):
@@ -507,13 +596,21 @@ def pytest_generate_tests(metafunc):
         configure("shared", [1], indirect=True, scope="package")
 
 def test_late(shared):
-    pass
-"#,
+    assert shared == "tests"
+    marker = Path(__file__).with_name("first_attempt")
+    if not marker.exists():
+        marker.touch()
+        pytest.fail("exercise the configured retry")
+"#
+            .replace("shared", &format!("shared_{name}")),
         )
         .unwrap();
     }
-    // Both the ordinary and inline (--maxfail) retry paths must keep checking.
+    // Both the ordinary and inline (--maxfail) retry paths must work.
     for maxfail in [None, Some(3)] {
+        for marker in ["parent_ran", "a/first_attempt", "b/first_attempt"] {
+            let _ = fs::remove_file(tests.join(marker));
+        }
         let config = RunConfig {
             project_root: repo.path().to_path_buf(),
             python_exe: python.clone(),
@@ -525,9 +622,14 @@ def test_late(shared):
             ..RunConfig::default()
         };
         let report = execute_cold_run(&config).await.unwrap();
-        assert_eq!(report.workers_requested, 2, "{report:?}");
-        assert_ne!(report.exit_code, 0, "{report:?}");
-        assert_eq!((report.passed, report.errors), (2, 2), "{report:?}");
+        assert_eq!(report.workers_requested, 1, "{report:?}");
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(
+            (report.passed, report.flaky, report.errors),
+            (2, 2, 0),
+            "{report:?}"
+        );
+        assert!(report.warnings.is_empty(), "{report:?}");
         let late: Vec<_> = report
             .results
             .iter()
@@ -536,14 +638,8 @@ def test_late(shared):
         assert_eq!(late.len(), 2, "{report:?}");
         for rec in late {
             assert_eq!(rec.attempts, 2, "{rec:?}");
-            assert!(
-                rec.longrepr.as_deref().is_some_and(
-                    |msg| msg.contains("Unexpected package fixture 'shared' for 'tests'")
-                ),
-                "{rec:?}"
-            );
         }
-        assert!(!tests.join("parent_ran").exists());
+        assert!(tests.join("parent_ran").exists());
         for name in ["a", "b"] {
             assert!(tests.join(name).join("local_ran").exists());
         }

@@ -21,6 +21,8 @@ from typing import Any
 
 import pytest
 
+from pyrn_worker_calls import _DependencyCalls
+
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
 _CTYPES_INIT_EXEMPT_EVENTS = frozenset({"ctypes.dlopen", "ctypes.dlsym"})
@@ -90,7 +92,6 @@ _AUDIT_EVENTS = (
             "os.listdir",
             "os.scandir",
             "sqlite3.connect",
-            "glob.glob",
             "glob.glob/2",
             "pathlib.Path.glob",
             "pathlib.Path.rglob",
@@ -280,7 +281,6 @@ def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
         os.path.dirname(os.__file__),
         str(Path(__file__).resolve().parent),
         str(root / ".venv"),
-        str(root / ".git"),
         str(root / ".pytest_cache"),
     ]
     with contextlib.suppress(Exception):
@@ -359,6 +359,9 @@ def _is_benign_external_path(
     norm = os.path.normcase(os.path.normpath(abs_path))
     if norm == os.path.normcase(os.path.normpath(os.devnull)):
         return True
+    # Git metadata is outside the indexed tree even inside the checkout.
+    if f"{os.sep}.git{os.sep}" in norm:
+        return False
     base = os.path.basename(norm)
     if (
         base in ("pyvenv.cfg", "localtime", "hosts", "resolv.conf", "nsswitch.conf")
@@ -383,6 +386,8 @@ def _is_benign_external_path(
         real = os.path.realpath(abs_path)
         norm_real = os.path.normcase(os.path.normpath(real))
         if norm_real != norm:
+            if f"{os.sep}.git{os.sep}" in norm_real:
+                return False
             for nb_pref in non_benign_prefixes:
                 if norm_real.startswith(nb_pref) or norm_real == nb_pref.rstrip(os.sep):
                     return False
@@ -457,6 +462,9 @@ def _looks_like_test_rel(rel_path: str) -> bool:
     return base.startswith("test_") or base.endswith("_test.py")
 
 
+_EXTERNAL_IMPORT = "<external import>"
+
+
 def _repo_caller_rel(
     root_str: str,
     root_lower: str,
@@ -464,21 +472,31 @@ def _repo_caller_rel(
     real_root_lower: str = "",
     raw_root_str: str = "",
     raw_root_lower: str = "",
+    *,
+    via_dependency: bool = False,
+    helper_callers: list | None = None,
 ) -> str | None:
-    """Return the repo-relative path of the innermost repo frame, or None for pytest/importlib internals."""
+    """Find the checkout caller or shared import that owns a trace event."""
     try:
         frame = sys._getframe(2)
     except ValueError:
         return None
     rr_str = real_root_str or root_str
     rr_lower = real_root_lower or root_lower
-    depth = 0
-    while frame is not None and depth < 32:
+    external_body = False
+    external_helper = None
+    while frame is not None:
+        if frame.f_globals is _DependencyCalls.on_call.__globals__:
+            frame = frame.f_back
+            continue
         fname = frame.f_code.co_filename
         if fname:
             if fname.startswith("<frozen importlib") or fname.startswith("<frozen zipimport"):
-                return None
-            if not fname.startswith("<"):
+                # Keep loader I/O out of application traces. Once an imported
+                # module itself ran, follow its loader back to the importer.
+                if not external_body:
+                    return None
+            elif not fname.startswith("<"):
                 norm_f = os.path.normcase(os.path.normpath(fname))
                 if norm_f != _PLUGIN_SELF_FILE:
                     rel, _ = _normalize_trace_repo_rel(
@@ -490,10 +508,22 @@ def _repo_caller_rel(
                         raw_root_str,
                         raw_root_lower,
                     )
+                    if helper_callers is not None and external_helper:
+                        helper_callers.append((frame, external_helper))
                     if rel is not None:
-                        return rel
+                        if via_dependency and not (external_body or external_helper):
+                            # A dependency can cache a callback supplied by the
+                            # checkout. Let the call observer inspect its caller.
+                            if helper_callers is not None:
+                                helper_callers.append((frame, None))
+                            return None
+                        # Subsequent imports can reuse this module via sys.modules
+                        # without repeating the observed read. Keep the input in
+                        # the shared module capture, even for a test-file importer.
+                        return _EXTERNAL_IMPORT if external_body else rel
                     mod_name = frame.f_globals.get("__name__", "") if frame.f_globals else ""
-                    if isinstance(mod_name, str) and (
+                    # pytest.importorskip can itself be the import boundary.
+                    if not external_body and isinstance(mod_name, str) and (
                         mod_name == "_pytest"
                         or mod_name.startswith("_pytest.")
                         or mod_name == "pluggy"
@@ -502,8 +532,12 @@ def _repo_caller_rel(
                         or mod_name.startswith("iniconfig.")
                     ):
                         return None
+                    if frame.f_code.co_name == "<module>":
+                        external_body = True
+                    elif via_dependency and (type(mod_name) is not str or
+                            mod_name.partition(".")[0] not in sys.stdlib_module_names):
+                        external_helper = frame
         frame = frame.f_back
-        depth += 1
     return None
 
 
@@ -984,10 +1018,10 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     if has_sidecar:
                         _record_audit_asset_path(tracer, cap, col_cap, sidecar)
                 _record_audit_taint(tracer, cap, col_cap, "dynamic:sqlite3.connect")
-    elif event == "glob.glob/2" or (event == "glob.glob" and sys.version_info < (3, 10)):
+    elif event == "glob.glob/2":
         path_arg = args[0] if args else None
-        root_dir = args[2] if (event == "glob.glob/2" and len(args) > 2) else None
-        dir_fd = args[3] if (event == "glob.glob/2" and len(args) > 3) else None
+        root_dir = args[2] if len(args) > 2 else None
+        dir_fd = args[3] if len(args) > 3 else None
         if dir_fd is not None:
             _record_audit_external_taint(tracer, cap, col_cap)
             return
@@ -1318,6 +1352,7 @@ class _PyrnTracer:
         self.repo_tool_id: int | None = None
         # Track code objects strictly by `id(code)` (while holding strong refs) because
         # structurally identical functions in different files have `code_a == code_b`!
+        self._calls = _DependencyCalls(self, {id(globals()), id(_DependencyCalls.on_call.__globals__)})
         self._repo_code_rels: dict[int, tuple[Any, str, bool]] = {}
         self._fired_repo_codes: dict[int, Any] = {}
         self.backend = "none"
@@ -1326,37 +1361,59 @@ class _PyrnTracer:
         self._installed = False
 
     def record_import_env(self, caller_rel: str, key: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("env_vars_read", key):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_env_by_file.setdefault(caller_rel, set()).add(key)
 
     def record_import_asset(self, caller_rel: str, rel: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("read_assets", rel):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_assets_by_file.setdefault(caller_rel, set()).add(rel)
 
     def record_import_dir(self, caller_rel: str, rel: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("listed_dirs", rel):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_dirs_by_file.setdefault(caller_rel, set()).add(rel)
 
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
+    def _dependency_owner(self, callers):
+        return _repo_caller_rel(
+            self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
+            self.raw_root_str, self.raw_root_lower, via_dependency=True, helper_callers=callers,
+        )
+
     def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
         cap.read_assets.add(rel)
+        if self._calls.remember("read_assets", rel):
+            self.record_import_asset(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["assets"].add(rel)
 
     def _add_cap_dir(self, cap: _ActiveTestCapture, rel: str) -> None:
         cap.listed_dirs.add(rel)
+        if self._calls.remember("listed_dirs", rel):
+            self.record_import_dir(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["dirs"].add(rel)
 
     def _add_cap_env(self, cap: _ActiveTestCapture, key: str) -> None:
         cap.env_vars_read.add(key)
+        if self._calls.remember("env_vars_read", key):
+            self.record_import_env(_EXTERNAL_IMPORT, key)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["env"].add(key)
 
     def _add_cap_taint(self, cap: _ActiveTestCapture, reason: str) -> None:
         cap.taint_reasons.add(reason)
+        if reason in (
+            "dynamic:external_file_read", "dynamic:symlink_read", "dynamic:environ_iter"
+        ) and self._calls.remember("taint_reasons", reason):
+            self.record_import_taint(_EXTERNAL_IMPORT, reason)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["taint"].add(reason)
@@ -1518,7 +1575,7 @@ class _PyrnTracer:
         if not _code_overlaps_lines(code, tainted_lines):
             return False
         repo_tid = self.repo_tool_id
-        if repo_tid is None or not hasattr(sys, "monitoring"):
+        if repo_tid is None:
             self._emit_reflect_line_taint(rel, sym_key)
             return False
         mon = sys.monitoring
@@ -1566,32 +1623,33 @@ class _PyrnTracer:
         self.check_preimported_repo_modules(extra_plugins)
         _ACTIVE_TRACER = self
 
-        if hasattr(sys, "monitoring"):
-            mon = sys.monitoring
-            claimed: list[int] = []
-            for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
-                try:
-                    name = "pyrn-tia" if not claimed else "pyrn-tia-repo"
-                    mon.use_tool_id(candidate, name)
-                    claimed.append(candidate)
-                    if len(claimed) == 2:
-                        break
-                except ValueError:
-                    continue
-            if len(claimed) == 2:
-                self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
-                mon.register_callback(
-                    self.tool_id, mon.events.PY_START, self._on_discover_py_start
-                )
-                mon.register_callback(
-                    self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
-                )
-                mon.register_callback(self.repo_tool_id, mon.events.LINE, self._on_repo_line)
-                mon.set_events(self.tool_id, mon.events.PY_START)
-            elif len(claimed) == 1:
-                self.tool_id = claimed[0]
-                mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
-                mon.set_events(self.tool_id, mon.events.PY_START)
+        mon = sys.monitoring
+        claimed: list[int] = []
+        for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
+            try:
+                name = "pyrn-tia" if not claimed else "pyrn-tia-repo"
+                mon.use_tool_id(candidate, name)
+                claimed.append(candidate)
+                if len(claimed) == 2:
+                    break
+            except ValueError:
+                continue
+        if claimed:
+            mon.register_callback(claimed[0], mon.events.CALL, self._calls.on_call)
+        if len(claimed) == 2:
+            self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
+            mon.register_callback(
+                self.tool_id, mon.events.PY_START, self._on_discover_py_start
+            )
+            mon.register_callback(
+                self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
+            )
+            mon.register_callback(self.repo_tool_id, mon.events.LINE, self._on_repo_line)
+            mon.set_events(self.tool_id, mon.events.PY_START)
+        elif len(claimed) == 1:
+            self.tool_id = claimed[0]
+            mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
+            mon.set_events(self.tool_id, mon.events.PY_START)
         if self.enable_audit:
             _install_audit_hook()
         self.backend = self._format_backend()
@@ -1607,24 +1665,24 @@ class _PyrnTracer:
         self.collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
-        if hasattr(sys, "monitoring"):
-            mon = sys.monitoring
-            if self.repo_tool_id is not None:
-                with contextlib.suppress(Exception):
-                    for code, _, _ in list(self._repo_code_rels.values()):
-                        with contextlib.suppress(Exception):
-                            mon.set_local_events(self.repo_tool_id, code, 0)
-                    mon.set_events(self.repo_tool_id, 0)
-                    mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
-                    mon.register_callback(self.repo_tool_id, mon.events.LINE, None)
-                    mon.free_tool_id(self.repo_tool_id)
-                self.repo_tool_id = None
-            if self.tool_id is not None:
-                with contextlib.suppress(Exception):
-                    mon.set_events(self.tool_id, 0)
-                    mon.register_callback(self.tool_id, mon.events.PY_START, None)
-                    mon.free_tool_id(self.tool_id)
-                self.tool_id = None
+        mon = sys.monitoring
+        if self.repo_tool_id is not None:
+            with contextlib.suppress(Exception):
+                for code, _, _ in list(self._repo_code_rels.values()):
+                    with contextlib.suppress(Exception):
+                        mon.set_local_events(self.repo_tool_id, code, 0)
+                mon.set_events(self.repo_tool_id, 0)
+                mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
+                mon.register_callback(self.repo_tool_id, mon.events.LINE, None)
+                mon.free_tool_id(self.repo_tool_id)
+            self.repo_tool_id = None
+        if self.tool_id is not None:
+            with contextlib.suppress(Exception):
+                mon.set_events(self.tool_id, 0)
+                self._calls.close(self.tool_id)
+                mon.register_callback(self.tool_id, mon.events.PY_START, None)
+                mon.free_tool_id(self.tool_id)
+            self.tool_id = None
         self._repo_code_rels.clear()
         self._fired_repo_codes.clear()
         self._line_armed_codes.clear()
@@ -1665,7 +1723,7 @@ class _PyrnTracer:
                     frame["sym"].add(sym)
 
     def _rearm_fired_repo_codes(self, count_restart: bool = False) -> None:
-        if self.tool_id is None or not hasattr(sys, "monitoring"):
+        if self.tool_id is None:
             return
         mon = sys.monitoring
         if self.repo_tool_id is not None:
@@ -1790,6 +1848,8 @@ class _PyrnTracer:
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
+        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+            return None
         if rel is not None:
             cid = id(code)
             self._repo_code_rels[cid] = (code, rel, is_symlink)
@@ -1835,6 +1895,8 @@ class _PyrnTracer:
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
+        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+            return None
         if rel is not None:
             cap = self.active
             if cap is not None:
@@ -1902,6 +1964,7 @@ class _PyrnTracer:
             self.file_taint_accum.clear()
 
         self._active_item = item
+        self._calls.reset_pending()
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,

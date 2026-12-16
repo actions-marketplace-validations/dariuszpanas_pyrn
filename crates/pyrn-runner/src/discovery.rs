@@ -17,7 +17,6 @@ use pyrn_core::tree::normalize_rel_path;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Stmt};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -440,21 +439,54 @@ struct ParametrizationScopes {
     module: bool,
     class: bool,
     package_or_unknown: bool,
+    in_generator: bool,
 }
 
 impl<'ast> Visitor<'ast> for ParametrizationScopes {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if let Stmt::FunctionDef(def) = stmt
+            && def.name.as_str() == "pytest_generate_tests"
+        {
+            let previous = self.in_generator;
+            self.in_generator = true;
+            self.visit_body(&def.body);
+            self.in_generator = previous;
+            return;
+        }
+        if let Stmt::ImportFrom(import) = stmt
+            && import.names.iter().any(|alias| {
+                alias.asname.as_ref().unwrap_or(&alias.name).as_str() == "pytest_generate_tests"
+            })
+        {
+            // An imported collector can promote a request after worker startup.
+            self.package_or_unknown = true;
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if self.package_or_unknown {
             return;
         }
-        if let Expr::Call(call) = expr
-            && match call.func.as_ref() {
-                Expr::Attribute(attribute) => attribute.attr.as_str() == "parametrize",
-                Expr::Name(name) => name.id.as_str() == "parametrize",
-                _ => false,
-            }
-        {
+        if let Expr::Call(call) = expr {
             let arguments = &call.arguments;
+            let method = match call.func.as_ref() {
+                Expr::Attribute(attribute) => attribute.attr.as_str(),
+                Expr::Name(name) => name.id.as_str(),
+                _ => "",
+            };
+            // An indirect decorator may be imported or bound under an alias.
+            // The scope override still controls the fixture's actual owner.
+            let indirect_override = arguments.find_keyword("indirect").is_some()
+                && arguments.find_keyword("scope").is_some();
+            if !matches!(
+                method,
+                "parametrize" | "register_fixture" | "_register_fixture"
+            ) && !indirect_override
+            {
+                visitor::walk_expr(self, expr);
+                return;
+            }
             if arguments
                 .keywords
                 .iter()
@@ -470,7 +502,7 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
                 let scope = arguments
                     .find_keyword("scope")
                     .map(|keyword| &keyword.value)
-                    .or_else(|| arguments.args.get(4));
+                    .or_else(|| arguments.args.get(4).filter(|_| method == "parametrize"));
                 match scope {
                     None | Some(Expr::NoneLiteral(_)) => {}
                     Some(Expr::StringLiteral(scope)) => match scope.value.to_str() {
@@ -481,6 +513,31 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
                     },
                     Some(_) => self.package_or_unknown = true,
                 }
+            }
+            // A direct call with a known scope is safe. Visit its arguments
+            // without treating the method itself as an escaped callback.
+            for arg in &arguments.args {
+                self.visit_expr(arg);
+            }
+            for keyword in &arguments.keywords {
+                self.visit_expr(&keyword.value);
+            }
+            return;
+        }
+        if self.in_generator {
+            match expr {
+                // Handing the Metafunc or its bound method to another function
+                // can change the effective scope without a literal call here.
+                Expr::Name(name) if name.id.as_str() == "metafunc" => {
+                    self.package_or_unknown = true;
+                    return;
+                }
+                Expr::Attribute(attr) if matches!(attr.value.as_ref(), Expr::Name(name) if name.id.as_str() == "metafunc") =>
+                {
+                    self.package_or_unknown |= attr.attr.as_str() == "parametrize";
+                    return;
+                }
+                _ => {}
             }
         }
         visitor::walk_expr(self, expr);
@@ -523,16 +580,25 @@ fn mentions_async_function(content: &str) -> bool {
     finder.found
 }
 
-fn detect_file_hints(content: &str) -> FileHints {
-    let parsed_scopes = classify_parsed_fixture_scopes(content);
+fn parametrization_scopes(content: &str) -> ParametrizationScopes {
     let mut overrides = ParametrizationScopes::default();
-    if content.contains("parametrize") {
+    if content.contains("parametrize")
+        || content.contains("pytest_generate_tests")
+        || content.contains("register_fixture")
+        || content.contains("indirect") && content.contains("scope")
+    {
         if let Ok(parsed) = ruff_python_parser::parse_module(content) {
             overrides.visit_body(&parsed.syntax().body);
         } else {
             overrides.package_or_unknown = true;
         }
     }
+    overrides
+}
+
+fn detect_file_hints(content: &str) -> FileHints {
+    let parsed_scopes = classify_parsed_fixture_scopes(content);
+    let overrides = parametrization_scopes(content);
     let parametrization_requires_whole_file = overrides.class || overrides.package_or_unknown;
     let has_strict_module_hook = contains_strict_module_hook(content)
         || parsed_scopes.has_package
@@ -1182,12 +1248,17 @@ pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) doctest_modules: bool,
     pub(crate) doctest_globs: Vec<String>,
     pub(crate) explicit_testpaths: bool,
+    pyargs: bool,
+    pub(crate) pyargs_search_paths: Vec<String>,
+    collect_in_virtualenv: bool,
+    expanded_testpaths: OnceLock<Vec<String>>,
     pub(crate) active_plugins: Vec<String>,
     pub(crate) disabled_plugins: BTreeSet<String>,
     pub(crate) extra_pythonpath: Vec<String>,
     pub(crate) usefixtures: Vec<String>,
     pub(crate) asyncio_stateful_loop_scope: bool,
     pub(crate) configured_report_outputs: Vec<PathBuf>,
+    config_addopts_tokens: Vec<String>,
 }
 
 fn read_text_lossy(path: &Path) -> Option<String> {
@@ -1279,61 +1350,7 @@ fn split_ini_values(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
-    let mut in_section = false;
-    let mut found = false;
-    let mut entries = BTreeMap::<String, String>::new();
-    let mut current_key: Option<String> = None;
-
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') && trimmed.starts_with('[') {
-            let header = trimmed
-                .split(['#', ';'])
-                .next()
-                .unwrap_or(trimmed)
-                .trim_end();
-            if header.ends_with(']') {
-                let sec = header[1..header.len() - 1].trim();
-                in_section = sec == target_section;
-                if in_section {
-                    found = true;
-                }
-                current_key = None;
-                continue;
-            }
-        }
-        if !in_section {
-            continue;
-        }
-        let is_continuation = raw_line.starts_with(' ') || raw_line.starts_with('\t');
-        if is_continuation && let Some(ref key) = current_key {
-            if !trimmed.is_empty()
-                && let Some(existing) = entries.get_mut(key)
-            {
-                if !existing.is_empty() {
-                    existing.push(' ');
-                }
-                existing.push_str(trimmed);
-            }
-            continue;
-        }
-        let sep_pos = raw_line.find('=').or_else(|| raw_line.find(':'));
-        if let Some(pos) = sep_pos {
-            let key = raw_line[..pos].trim().to_ascii_lowercase();
-            let val = raw_line[pos + 1..].trim().to_owned();
-            if !key.is_empty() {
-                entries.insert(key.clone(), val);
-                current_key = Some(key);
-            }
-        }
-    }
-
-    found.then_some(entries)
-}
+use pyrn_core::config::parse_ini_section as parse_ini_section_entries;
 
 fn extract_toml_str_list_allow_empty(val: Option<&toml::Value>) -> Option<Vec<String>> {
     match val? {
@@ -1373,16 +1390,11 @@ fn extract_toml_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {
 
 fn extract_toml_addopts_tokens(val: Option<&toml::Value>) -> Vec<String> {
     match val {
+        // Array entries are already individual argv elements. Splitting again
+        // turns spaces in option values (e.g. --ignore) into extra targets.
         Some(toml::Value::Array(arr)) => arr
             .iter()
-            .filter_map(|v| v.as_str())
-            .flat_map(|elem| {
-                if elem.is_empty() {
-                    vec![String::new()]
-                } else {
-                    split_shell_tokens(elem)
-                }
-            })
+            .filter_map(|v| v.as_str().map(str::to_owned))
             .collect(),
         Some(toml::Value::String(s)) => split_shell_tokens(s),
         _ => Vec::new(),
@@ -2164,6 +2176,7 @@ pub(crate) struct EffectiveDiscoveryEnv<'a> {
     pub(crate) addopts: Option<&'a str>,
     pub(crate) plugins: Option<&'a str>,
     pub(crate) pythonpath: Option<&'a str>,
+    pub(crate) invocation_dir: Option<&'a str>,
 }
 
 fn resolve_effective_discovery_config_with_env(
@@ -2325,6 +2338,19 @@ fn resolve_effective_discovery_config_with_env(
             env_parsed.unresolved_roots,
         );
     }
+    // pytest resolves --ignore and --ignore-glob against the caller's cwd,
+    // even when the governing config is in a parent directory. Only rebase
+    // the parsed addopts rules. The worker receives the original arguments,
+    // and explicit PyRN CLI ignores already use project-relative paths.
+    if let Some(dir) = env.invocation_dir {
+        for path in cfg
+            .pytest_ignore
+            .iter_mut()
+            .chain(&mut cfg.pytest_ignore_globs)
+        {
+            *path = format!("{dir}/{path}");
+        }
+    }
     // Preserve any positional collection targets supplied via passthrough `extra_pytest_args` as
     // fail-safe ignore exemptions (leaving passthrough `--ignore*` filtering to pytest hooks).
     if !options.extra_pytest_args.is_empty() {
@@ -2405,11 +2431,11 @@ fn resolve_effective_discovery_config_with_env(
     // Expand `--pyargs` positional targets across repo root plus configured `pythonpath`,
     // `addopts` `-o pythonpath=...` (unless overridden via explicit `-o pythonpath=...`),
     // `PYTHONPATH`, and `source_roots` BEFORE resolving absolute/`..` candidates below.
-    if pyrn_core::config::args_enable_pyargs(&config_addopts_tokens)
+    let pyargs = pyrn_core::config::args_enable_pyargs(&config_addopts_tokens)
         || pyrn_core::config::args_enable_pyargs(&env_shlex_tokens)
-        || pyrn_core::config::args_enable_pyargs(options.extra_pytest_args)
-    {
-        let mut pyargs_search_paths = Vec::new();
+        || pyrn_core::config::args_enable_pyargs(options.extra_pytest_args);
+    let mut pyargs_search_paths = Vec::new();
+    if pyargs {
         extend_unique_strings(&mut pyargs_search_paths, extra_pythonpath.clone());
         if !cli_overrode_pythonpath {
             extend_unique_strings(
@@ -2515,18 +2541,54 @@ fn resolve_effective_discovery_config_with_env(
     collect_report_outputs_from_tokens(options.extra_pytest_args, &mut configured_report_outputs);
 
     let asyncio_stateful_loop_scope = extra_opts.has_stateful_asyncio_loop_scope();
+    let collect_in_virtualenv = config_addopts_tokens
+        .iter()
+        .chain(&env_tokens)
+        .chain(options.extra_pytest_args)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--collect-in-virtualenv");
     EffectiveDiscoveryConfig {
         config: cfg,
         doctest_modules: cli_doctest_modules || addopts_doctest,
         doctest_globs,
         explicit_testpaths,
+        pyargs,
+        pyargs_search_paths,
+        collect_in_virtualenv,
+        expanded_testpaths: OnceLock::new(),
         active_plugins,
         disabled_plugins,
         extra_pythonpath,
         usefixtures: extra_opts.usefixtures,
         asyncio_stateful_loop_scope,
         configured_report_outputs,
+        config_addopts_tokens,
     }
+}
+
+/// Return configured pytest arguments in precedence order, before worker-only
+/// sanitization strips options that the supervisor must handle once per run.
+/// Keep the two sources separate so a trailing optional value cannot consume
+/// a positional argument from a different source.
+#[must_use]
+pub fn configured_pytest_args(
+    project_root: &Path,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let effective = resolve_effective_discovery_for_root(
+        project_root,
+        &PyrnConfig::default(),
+        config_file,
+        extra_pytest_args,
+        env_addopts,
+        false,
+    );
+    (
+        effective.config_addopts_tokens,
+        env_addopts.map(split_shell_tokens).unwrap_or_default(),
+    )
 }
 
 pub(crate) fn resolve_effective_discovery_for_root(
@@ -2547,6 +2609,7 @@ pub(crate) fn resolve_effective_discovery_for_root(
             addopts: env_addopts,
             plugins: None,
             pythonpath: None,
+            invocation_dir: None,
         },
         addopts_overrides_pythonpath,
     )
@@ -2613,7 +2676,7 @@ fn replace_pytest_pythonpath_in_source_roots(
 }
 
 pub(crate) fn resolve_effective_discovery_targets(
-    _root_canon: &Path,
+    root_canon: &Path,
     resolved: &ResolvedTargets,
     effective: &EffectiveDiscoveryConfig,
 ) -> Vec<String> {
@@ -2623,8 +2686,13 @@ pub(crate) fn resolve_effective_discovery_targets(
             // pytest's implicit collection root includes root, sibling and nested
             // tests regardless of whether a conventional tests/ directory exists.
             vec![".".to_owned()]
-        } else {
+        } else if effective.pyargs {
             cfg.testpaths.clone()
+        } else {
+            effective
+                .expanded_testpaths
+                .get_or_init(|| cfg.testpaths_in_dir(root_canon))
+                .clone()
         }
     } else {
         resolved.file_targets.clone()
@@ -2699,6 +2767,7 @@ pub fn apply_pytest_cli_overrides_with_env_addopts_and_pythonpath(
             addopts: env_addopts,
             plugins: None,
             pythonpath: env_pythonpath,
+            invocation_dir: None,
         },
         false,
     );
@@ -2829,6 +2898,19 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
     tokens: &[String],
     strip_config_file: bool,
 ) -> Vec<String> {
+    partition_addopts(tokens, strip_config_file).worker
+}
+
+struct AddoptsPartition<'a> {
+    worker: Vec<String>,
+    targets: Vec<String>,
+    ambiguous: Vec<(&'a str, &'a str)>,
+}
+
+/// Use the same option arities as worker sanitization. In particular the
+/// argument to `--cov src`, a marker expression or a report filename must
+/// never narrow collection, even if it names an existing directory.
+fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsPartition<'_> {
     const CONFLICTING_BOOL: &[&str] = &[
         "-f",
         "--looponfail",
@@ -2921,14 +3003,91 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
         "--log-file-level",
         "--log-file-format",
         "--log-file-date-format",
+        "--log-file-mode",
+        "--log-auto-indent",
+        "--log-disable",
+        "--show-capture",
+        "--verbosity",
+        "--report-chars",
+        "--max-warnings",
+        "--pdbcls",
+        "--pastebin",
+        "--ds",
+        "--dc",
+        "--timeout",
+        "--timeout-method",
+        "--asyncio-mode",
+        "--reruns",
+        "--reruns-delay",
+    ];
+    // A following word can only be a target when the preceding option is
+    // known to take no argument. Unknown plugin options need an explicit
+    // separator between flag and value to avoid silently narrowing discovery.
+    const SWITCHES: &[&str] = &[
+        "--markers",
+        "--exitfirst",
+        "--strict-config",
+        "--strict-markers",
+        "--strict",
+        "--fixtures",
+        "--funcargs",
+        "--fixtures-per-test",
+        "--pdb",
+        "--trace",
+        "--runxfail",
+        "--sw",
+        "--stepwise",
+        "--sw-skip",
+        "--stepwise-skip",
+        "--sw-reset",
+        "--stepwise-reset",
+        "--verbose",
+        "--no-header",
+        "--no-summary",
+        "--no-fold-skipped",
+        "--force-short-summary",
+        "--quiet",
+        "--disable-warnings",
+        "--disable-pytest-warnings",
+        "--showlocals",
+        "--no-showlocals",
+        "--xfail-tb",
+        "--fulltrace",
+        "--full-trace",
+        "--collectonly",
+        "--collect-only",
+        "--co",
+        "--pyargs",
+        "--noconftest",
+        "--keepduplicates",
+        "--keep-duplicates",
+        "--collect-in-virtualenv",
+        "--continue-on-collection-errors",
+        "--doctest-modules",
+        "--doctest-ignore-import-errors",
+        "--doctest-continue-on-failure",
+        "--version",
+        "--help",
+        "--disable-plugin-autoload",
+        "--traceconfig",
+        "--trace-config",
+        "--setuponly",
+        "--setup-only",
+        "--setupshow",
+        "--setup-show",
+        "--setupplan",
+        "--setup-plan",
     ];
 
     let mut kept = Vec::with_capacity(tokens.len());
+    let mut targets = Vec::new();
+    let mut ambiguous = Vec::new();
     let mut i = 0usize;
     let n = tokens.len();
     while i < n {
         let tok = tokens[i].as_str();
         if tok == "--" {
+            targets.extend_from_slice(&tokens[i + 1..]);
             kept.extend(tokens[i..].iter().cloned());
             break;
         }
@@ -2991,7 +3150,16 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
             i += if consume_next { 2 } else { 1 };
             continue;
         }
-        if !has_eq && KEPT_WITH_VALUE.contains(&tok) {
+        let short_tail = tok
+            .strip_prefix('-')
+            .filter(|s| !s.starts_with('-'))
+            .map(|s| s.trim_start_matches(['v', 'q', 'x', 's', 'l', 'h', 'V']));
+        let next_is_word = tokens.get(i + 1).is_some_and(|s| !s.starts_with('-'));
+        if !has_eq
+            && (KEPT_WITH_VALUE.contains(&tok)
+                || matches!(short_tail, Some("c" | "k" | "m" | "o" | "p" | "r" | "W"))
+                || tok == "--debug" && next_is_word)
+        {
             kept.push(tok.to_owned());
             if i + 1 < n {
                 kept.push(tokens[i + 1].clone());
@@ -3002,10 +3170,143 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
             continue;
         }
 
+        if !tok.starts_with('-') {
+            targets.push(tok.to_owned());
+        } else if !has_eq
+            && next_is_word
+            && !SWITCHES.contains(&tok)
+            && !short_tail
+                .is_some_and(|s| s.is_empty() || s.starts_with(['c', 'k', 'm', 'o', 'p', 'r', 'W']))
+        {
+            // A plugin may accept more than one argument. Keep the complete
+            // group as passthrough data until another option starts.
+            kept.push(tok.to_owned());
+            i += 1;
+            while let Some(word) = tokens.get(i).filter(|s| !s.starts_with('-')) {
+                ambiguous.push((tok, word.as_str()));
+                kept.push(word.clone());
+                i += 1;
+            }
+            continue;
+        }
         kept.push(tok.to_owned());
         i += 1;
     }
-    kept
+    AddoptsPartition {
+        worker: kept,
+        targets,
+        ambiguous,
+    }
+}
+
+/// Convert dotted module selectors to checkout paths before validating them.
+/// The caller has already prefixed relative targets with the invocation dir.
+/// Leave ordinary paths and missing modules alone for normal path diagnostics.
+pub(crate) fn expand_run_pyargs(
+    root: &Path,
+    invocation_dir: Option<&str>,
+    targets: &mut [String],
+    search_paths: &[String],
+) {
+    let prefix = invocation_dir.map(|dir| format!("{dir}/"));
+    for target in targets {
+        let raw = prefix
+            .as_deref()
+            .and_then(|p| target.strip_prefix(p))
+            .unwrap_or(target);
+        let (module, selector) = raw
+            .split_once("::")
+            .map_or((raw, ""), |(name, _)| (name, &raw[name.len()..]));
+        let mut candidates = Vec::new();
+        pyrn_core::config::expand_pyargs_candidates_with_search_paths(
+            &[module.to_owned()],
+            &mut candidates,
+            &mut Vec::new(),
+            &[],
+        );
+        if candidates.is_empty() {
+            continue;
+        }
+        // A literal dotted filename is a filesystem fallback, not an import.
+        let paths = candidates
+            .iter()
+            .filter(|p| p.as_str() != module || !module.contains('.'));
+        if let Some(path) = search_paths
+            .iter()
+            .map(Path::new)
+            .chain([Path::new("")])
+            .flat_map(|dir| paths.clone().map(move |p| dir.join(p)))
+            .find(|p| root.join(p).exists())
+        {
+            *target = format!("{}{selector}", path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+pub(crate) fn configured_run_targets(
+    project_root: &Path,
+    sources: &[&[String]],
+    invocation_dir: Option<&str>,
+    explicit: Vec<String>,
+) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    let cwd = project_root.join(invocation_dir.unwrap_or_default());
+    let pyargs = sources
+        .iter()
+        .any(|args| pyrn_core::config::args_enable_pyargs(args));
+    for args in sources {
+        let parsed = partition_addopts(args, false);
+        for (flag, value) in parsed.ambiguous {
+            // Unknown plugins often accept ordinary words (--case sample).
+            // Never let such an argument silently select a passing subset.
+            let path = value.split_once("::").map_or(value, |(path, _)| path);
+            if !path.is_empty() && (pyargs || cwd.join(path).exists()) {
+                bail!(
+                    "ambiguous pytest argument after '{flag}': use '{flag}=VALUE' for an option value, or put the test target before the flag"
+                );
+            }
+        }
+        for target in parsed.targets {
+            let path = target.split_once("::").map_or(target.as_str(), |(p, _)| p);
+            if let Some(dir) = invocation_dir
+                && !path.trim().is_empty()
+                && Path::new(path).is_relative()
+            {
+                targets.push(format!("{dir}/{target}"));
+            } else {
+                targets.push(target);
+            }
+        }
+    }
+    targets.extend(explicit);
+    Ok(targets)
+}
+
+pub(crate) fn wants_stepwise(args: &[String]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        matches!(
+            a.as_str(),
+            "--sw"
+                | "--stepwise"
+                | "--sw-skip"
+                | "--stepwise-skip"
+                | "--sw-reset"
+                | "--stepwise-reset"
+        )
+    })
+}
+
+fn pytest_import_mode(args: &[String]) -> Option<&str> {
+    let mut mode = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => break,
+            "--import-mode" => mode = args.next(),
+            _ => mode = arg.strip_prefix("--import-mode=").or(mode),
+        }
+    }
+    mode
 }
 
 #[must_use]
@@ -3032,6 +3333,7 @@ pub(crate) fn effective_worker_pytest_args_with_env(
             addopts: env_addopts,
             plugins: None,
             pythonpath: None,
+            invocation_dir: None,
         },
         false,
     );
@@ -3042,6 +3344,16 @@ pub(crate) fn effective_worker_pytest_args_with_env(
         out.extend(sanitize_pytest_addopts_tokens(&env_tokens, strip_cfg));
     }
     out.extend(extra_pytest_args.iter().cloned());
+    // Both settings affect worker startup before pytest parses project addopts.
+    // Only mirror these idempotent options; explicit arguments take precedence.
+    if wants_stepwise(&eff.config_addopts_tokens) && !wants_stepwise(&out) {
+        out.push("--stepwise".to_owned());
+    }
+    if pytest_import_mode(&out).is_none()
+        && pytest_import_mode(&eff.config_addopts_tokens) == Some("importlib")
+    {
+        out.push("--import-mode=importlib".to_owned());
+    }
     if eff.doctest_modules && !out.iter().any(|arg| arg == "--doctest-modules") {
         out.push("--doctest-modules".to_owned());
     }
@@ -3210,122 +3522,6 @@ fn process_cli_discovery_args() -> Option<(Option<PathBuf>, Vec<String>)> {
     parse_pyrn_run_cli_discovery_args(&argv)
 }
 
-#[derive(Clone, Debug)]
-struct GitIgnoreRule {
-    pattern: String,
-    anchored: bool,
-    dir_only: bool,
-    negated: bool,
-}
-
-fn find_git_root_and_dirs(start: &Path) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
-    for ancestor in start.ancestors() {
-        let dot_git = ancestor.join(".git");
-        if dot_git.is_dir() {
-            let root = clean_canonical_path(
-                fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf()),
-            );
-            let git_dir = clean_canonical_path(fs::canonicalize(&dot_git).unwrap_or(dot_git));
-            return Some((root, git_dir, None));
-        }
-        if dot_git.is_file()
-            && let Some(text) = read_text_lossy(&dot_git)
-        {
-            for line in text.lines() {
-                if let Some(raw) = line.trim().strip_prefix("gitdir:") {
-                    let raw_path = PathBuf::from(raw.trim());
-                    let resolved = if raw_path.is_absolute() {
-                        raw_path
-                    } else {
-                        ancestor.join(raw_path)
-                    };
-                    let git_dir =
-                        clean_canonical_path(fs::canonicalize(&resolved).unwrap_or(resolved));
-                    let common_dir = read_text_lossy(&git_dir.join("commondir")).and_then(|c| {
-                        let trimmed = c.trim();
-                        if trimmed.is_empty() {
-                            return None;
-                        }
-                        let cp = PathBuf::from(trimmed);
-                        let abs = if cp.is_absolute() {
-                            cp
-                        } else {
-                            git_dir.join(cp)
-                        };
-                        Some(clean_canonical_path(fs::canonicalize(&abs).unwrap_or(abs)))
-                    });
-                    let root = clean_canonical_path(
-                        fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf()),
-                    );
-                    return Some((root, git_dir, common_dir));
-                }
-            }
-        }
-    }
-    None
-}
-
-fn strip_unescaped_trailing_spaces(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
-        let mut backslashes = 0usize;
-        let mut idx = end - 1;
-        while idx > 0 && bytes[idx - 1] == b'\\' {
-            backslashes += 1;
-            idx -= 1;
-        }
-        if backslashes % 2 == 1 {
-            break;
-        }
-        end -= 1;
-    }
-    &line[..end]
-}
-
-fn parse_gitignore_content(text: &str) -> Vec<GitIgnoreRule> {
-    let mut rules = Vec::new();
-    for raw_line in text.lines() {
-        let no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line = strip_unescaped_trailing_spaces(no_cr);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (negated, rest) = if let Some(after) = line.strip_prefix('!') {
-            (true, after)
-        } else {
-            (false, line)
-        };
-        let rest = if let Some(after) = rest.strip_prefix("\\#") {
-            format!("#{after}")
-        } else if let Some(after) = rest.strip_prefix("\\!") {
-            format!("!{after}")
-        } else {
-            rest.to_owned()
-        };
-        let mut pat = rest.as_str();
-        let dir_only = pat.ends_with('/') && !pat.ends_with("\\/");
-        while pat.ends_with('/') && !pat.ends_with("\\/") {
-            pat = &pat[..pat.len() - 1];
-        }
-        if pat.is_empty() {
-            continue;
-        }
-        let anchored = pat.contains('/');
-        let pat = pat.strip_prefix('/').unwrap_or(pat);
-        if pat.is_empty() {
-            continue;
-        }
-        rules.push(GitIgnoreRule {
-            pattern: pat.to_owned(),
-            anchored,
-            dir_only,
-            negated,
-        });
-    }
-    rules
-}
-
 fn match_char_class(pat: &[char], open_idx: usize, ch: char) -> Option<(usize, bool)> {
     let len = pat.len();
     let mut i = open_idx + 1;
@@ -3368,320 +3564,6 @@ fn match_char_class(pat: &[char], open_idx: usize, ch: char) -> Option<(usize, b
         }
     }
     None
-}
-
-fn gitignore_glob_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    let plen = pat.len();
-    let tlen = txt.len();
-    let cols = tlen + 1;
-    let mut memo = vec![0u8; (plen + 1) * cols];
-
-    fn rec(pat: &[char], txt: &[char], pi: usize, ti: usize, cols: usize, memo: &mut [u8]) -> bool {
-        let key = pi * cols + ti;
-        if memo[key] != 0 {
-            return memo[key] == 2;
-        }
-        let res = if pi == pat.len() {
-            ti == txt.len()
-        } else if pi + 2 < pat.len()
-            && pat[pi] == '*'
-            && pat[pi + 1] == '*'
-            && pat[pi + 2] == '/'
-            && (pi == 0 || pat[pi - 1] == '/')
-        {
-            let at_boundary = ti == 0 || txt[ti - 1] == '/';
-            (at_boundary && rec(pat, txt, pi + 3, ti, cols, memo))
-                || (ti < txt.len() && rec(pat, txt, pi, ti + 1, cols, memo))
-        } else if pi + 2 == pat.len()
-            && pat[pi] == '*'
-            && pat[pi + 1] == '*'
-            && (pi == 0 || pat[pi - 1] == '/')
-        {
-            // Standalone trailing `/**` or bare `**` matches everything remaining across `/`.
-            // Any other `**` adjacent to non-`/` characters (e.g. `tests/test**.py` or `***`)
-            // falls through to ordinary `*` so it never crosses `/`.
-            true
-        } else if pat[pi] == '*' {
-            rec(pat, txt, pi + 1, ti, cols, memo)
-                || (ti < txt.len() && txt[ti] != '/' && rec(pat, txt, pi, ti + 1, cols, memo))
-        } else if pat[pi] == '?' {
-            ti < txt.len() && txt[ti] != '/' && rec(pat, txt, pi + 1, ti + 1, cols, memo)
-        } else if pat[pi] == '[' {
-            if ti < txt.len()
-                && txt[ti] != '/'
-                && let Some((next_pi, ok)) = match_char_class(pat, pi, txt[ti])
-            {
-                ok && rec(pat, txt, next_pi, ti + 1, cols, memo)
-            } else if match_char_class(pat, pi, 'a').is_some() {
-                false
-            } else {
-                ti < txt.len() && txt[ti] == '[' && rec(pat, txt, pi + 1, ti + 1, cols, memo)
-            }
-        } else if pat[pi] == '\\' && pi + 1 < pat.len() {
-            ti < txt.len() && txt[ti] == pat[pi + 1] && rec(pat, txt, pi + 2, ti + 1, cols, memo)
-        } else {
-            ti < txt.len() && txt[ti] == pat[pi] && rec(pat, txt, pi + 1, ti + 1, cols, memo)
-        };
-        memo[key] = if res { 2 } else { 1 };
-        res
-    }
-
-    rec(&pat, &txt, 0, 0, cols, &mut memo)
-}
-
-fn tracked_lookup_key(rel: &str) -> String {
-    let norm = normalize_rel_path(rel);
-    #[cfg(windows)]
-    {
-        norm.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        norm
-    }
-}
-
-fn load_git_tracked_paths(git_root: &Path) -> Option<(HashSet<String>, HashSet<String>)> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(git_root)
-        .args(["ls-files", "--cached", "-z"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut tracked_files = HashSet::new();
-    let mut tracked_dirs = HashSet::new();
-    for raw in output.stdout.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let s = String::from_utf8_lossy(raw);
-        let key = tracked_lookup_key(&s);
-        if key.is_empty() {
-            continue;
-        }
-        let mut search_from = 0usize;
-        while let Some(slash_offset) = key[search_from..].find('/') {
-            let dir_end = search_from + slash_offset;
-            tracked_dirs.insert(key[..dir_end].to_owned());
-            search_from = dir_end + 1;
-        }
-        tracked_files.insert(key);
-    }
-    Some((tracked_files, tracked_dirs))
-}
-
-struct GitIgnoreMatcher {
-    git_root: PathBuf,
-    tracked_files: HashSet<String>,
-    tracked_dirs: HashSet<String>,
-    exclude_rules: Vec<GitIgnoreRule>,
-    dir_rules: RefCell<HashMap<String, Vec<GitIgnoreRule>>>,
-}
-
-impl GitIgnoreMatcher {
-    fn for_repo(root_canon: &Path) -> Option<Self> {
-        let (git_root, git_dir, common_dir) = find_git_root_and_dirs(root_canon)?;
-        // Fail closed: if tracked Git index state cannot be loaded, disable `.gitignore`
-        // suppression so untrusted `.gitignore` edits can never hide tracked tests.
-        let (tracked_files, tracked_dirs) = load_git_tracked_paths(&git_root)?;
-        let mut exclude_rules = Vec::new();
-        if let Some(ref common) = common_dir
-            && common != &git_dir
-            && let Some(text) = read_text_lossy(&common.join("info").join("exclude"))
-        {
-            exclude_rules.extend(parse_gitignore_content(&text));
-        }
-        if let Some(text) = read_text_lossy(&git_dir.join("info").join("exclude")) {
-            exclude_rules.extend(parse_gitignore_content(&text));
-        }
-        Some(Self {
-            git_root,
-            tracked_files,
-            tracked_dirs,
-            exclude_rules,
-            dir_rules: RefCell::new(HashMap::new()),
-        })
-    }
-
-    fn ensure_dir_loaded(&self, dir_rel: &str) {
-        if self.dir_rules.borrow().contains_key(dir_rel) {
-            return;
-        }
-        let gi_path = if dir_rel.is_empty() {
-            self.git_root.join(".gitignore")
-        } else {
-            self.git_root.join(dir_rel).join(".gitignore")
-        };
-        let rules = read_text_lossy(&gi_path)
-            .map(|text| parse_gitignore_content(&text))
-            .unwrap_or_default();
-        self.dir_rules
-            .borrow_mut()
-            .insert(dir_rel.to_owned(), rules);
-    }
-
-    fn eval_rules(rules: &[GitIgnoreRule], sub_rel: &str, is_dir: bool, ignored: &mut bool) {
-        let basename = sub_rel.rsplit('/').next().unwrap_or(sub_rel);
-        for rule in rules {
-            if rule.dir_only && !is_dir {
-                continue;
-            }
-            let matched = if rule.anchored {
-                gitignore_glob_match(&rule.pattern, sub_rel)
-            } else {
-                gitignore_glob_match(&rule.pattern, basename)
-            };
-            if matched {
-                *ignored = !rule.negated;
-            }
-        }
-    }
-
-    fn is_single_path_ignored(&self, rel: &str, is_dir: bool) -> bool {
-        let mut ignored = false;
-        Self::eval_rules(&self.exclude_rules, rel, is_dir, &mut ignored);
-
-        self.ensure_dir_loaded("");
-        if let Some(root_rules) = self.dir_rules.borrow().get("") {
-            Self::eval_rules(root_rules, rel, is_dir, &mut ignored);
-        }
-
-        let mut search_from = 0usize;
-        while let Some(slash_offset) = rel[search_from..].find('/') {
-            let dir_end = search_from + slash_offset;
-            let dir_rel = &rel[..dir_end];
-            let sub_rel = &rel[dir_end + 1..];
-            if !sub_rel.is_empty() {
-                self.ensure_dir_loaded(dir_rel);
-                if let Some(rules) = self.dir_rules.borrow().get(dir_rel) {
-                    Self::eval_rules(rules, sub_rel, is_dir, &mut ignored);
-                }
-            }
-            search_from = dir_end + 1;
-        }
-
-        ignored
-    }
-
-    fn is_ignored(&self, abs_path: &Path, is_dir: bool) -> bool {
-        let Ok(rel_os) = abs_path.strip_prefix(&self.git_root) else {
-            return false;
-        };
-        let rel = normalize_rel_path(&rel_os.to_string_lossy());
-        if rel.is_empty() {
-            return false;
-        }
-        let key = tracked_lookup_key(&rel);
-        // Git never ignores tracked files or ancestor directories containing tracked files; keep
-        // them discoverable even if a candidate `.gitignore` edit matches them.
-        if is_dir {
-            if self.tracked_dirs.contains(&key) || self.tracked_files.contains(&key) {
-                return false;
-            }
-        } else if self.tracked_files.contains(&key) {
-            return false;
-        }
-        // Check ancestor directories first (matching git's directory-pruning semantics).
-        let mut search_from = 0usize;
-        while let Some(slash_offset) = rel[search_from..].find('/') {
-            let dir_end = search_from + slash_offset;
-            let ancestor_rel = &rel[..dir_end];
-            if self.is_single_path_ignored(ancestor_rel, true) {
-                return true;
-            }
-            search_from = dir_end + 1;
-        }
-        self.is_single_path_ignored(&rel, is_dir)
-    }
-
-    fn is_ignored_below_explicit_dir(
-        &self,
-        abs_path: &Path,
-        explicit_dir_abs: &Path,
-        is_dir: bool,
-    ) -> bool {
-        let Ok(base_os) = explicit_dir_abs.strip_prefix(&self.git_root) else {
-            return false;
-        };
-        let base_rel = normalize_rel_path(&base_os.to_string_lossy())
-            .trim_end_matches('/')
-            .to_owned();
-        if base_rel.is_empty() {
-            return self.is_ignored(abs_path, is_dir);
-        }
-        let Ok(rel_os) = abs_path.strip_prefix(&self.git_root) else {
-            return false;
-        };
-        let rel = normalize_rel_path(&rel_os.to_string_lossy());
-        if rel.is_empty() || rel == base_rel {
-            return false;
-        }
-        let key = tracked_lookup_key(&rel);
-        if is_dir {
-            if self.tracked_dirs.contains(&key) || self.tracked_files.contains(&key) {
-                return false;
-            }
-        } else if self.tracked_files.contains(&key) {
-            return false;
-        }
-
-        let eval_nested = |target_rel: &str, target_is_dir: bool| -> bool {
-            let Some(sub_under_base) = target_rel
-                .strip_prefix(&base_rel)
-                .and_then(|s| s.strip_prefix('/'))
-            else {
-                return false;
-            };
-            let mut ignored = false;
-            self.ensure_dir_loaded(&base_rel);
-            if let Some(rules) = self.dir_rules.borrow().get(&base_rel) {
-                Self::eval_rules(rules, sub_under_base, target_is_dir, &mut ignored);
-            }
-            let mut search_from = 0usize;
-            while let Some(slash_offset) = sub_under_base[search_from..].find('/') {
-                let sub_dir_end = search_from + slash_offset;
-                let dir_rel = format!("{base_rel}/{}", &sub_under_base[..sub_dir_end]);
-                let sub_rel = &sub_under_base[sub_dir_end + 1..];
-                if !sub_rel.is_empty() {
-                    self.ensure_dir_loaded(&dir_rel);
-                    if let Some(rules) = self.dir_rules.borrow().get(&dir_rel) {
-                        Self::eval_rules(rules, sub_rel, target_is_dir, &mut ignored);
-                    }
-                }
-                search_from = sub_dir_end + 1;
-            }
-            ignored
-        };
-
-        let prefix_len = base_rel.len() + 1;
-        if rel.len() > prefix_len
-            && rel.starts_with(&base_rel)
-            && rel.as_bytes()[base_rel.len()] == b'/'
-        {
-            let mut search_from = prefix_len;
-            while let Some(slash_offset) = rel[search_from..].find('/') {
-                let dir_end = search_from + slash_offset;
-                let ancestor_rel = &rel[..dir_end];
-                if eval_nested(ancestor_rel, true) {
-                    return true;
-                }
-                search_from = dir_end + 1;
-            }
-        }
-        eval_nested(&rel, is_dir)
-    }
 }
 
 /// Discover test files under `targets` (files, directories, or `file::nodeid` targets) honoring
@@ -5880,6 +5762,9 @@ pub(crate) struct ConftestFixtureSummary {
     /// Only a successful source scan can rule out an xdist worker ID reference.
     #[serde(skip)]
     xdist_worker_unreferenced: bool,
+    /// A conftest or plugin hook can promote a fixture after the boot handshake.
+    #[serde(default)]
+    generated_package_scope: bool,
     defs: Vec<ConftestFixtureDef>,
     dynamic_module_scope: bool,
     dynamic_package_scope: bool,
@@ -6965,6 +6850,7 @@ fn parse_conftest_module_fixtures_from_lines(
     ConftestFixtureSummary {
         grouping,
         xdist_worker_unreferenced: false,
+        generated_package_scope: false,
         defs,
         dynamic_module_scope,
         dynamic_package_scope,
@@ -16019,6 +15905,9 @@ fn scan_module_level_fixture_bindings(
         summary.xdist_worker_unreferenced = !content.contains("PYTEST_XDIST_WORKER")
             && !content.contains(char::REPLACEMENT_CHARACTER);
     }
+    summary.generated_package_scope = (content.contains("pytest_generate_tests")
+        || content.contains("register_fixture"))
+        && parametrization_scopes(content).package_or_unknown;
     let (site_module_bound_names, site_module_binding_counts) = if site_plugin_mode {
         let Some(pair) = collect_site_plugin_module_bindings(content) else {
             summary.dynamic_module_scope = true;
@@ -16122,6 +16011,11 @@ fn scan_module_level_fixture_bindings(
             .filter(|_| inert_package_initializers(root_canon, file_path, ctx))
     } else {
         None
+    };
+    let ordinary_instances = if track_local_helpers && !line_numbers.is_empty() {
+        class_startup::ordinary_instances(content)
+    } else {
+        HashSet::new()
     };
     let verified_classes = track_local_helpers
         && track_conftest_reg
@@ -18049,6 +17943,7 @@ fn scan_module_level_fixture_bindings(
                             summary.has_conftest_plugin_registration |=
                                 sub.has_conftest_plugin_registration;
                             summary.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
+                            summary.generated_package_scope |= sub.generated_package_scope;
                             summary
                                 .unresolved_imported_names
                                 .extend(sub.unresolved_imported_names);
@@ -18321,7 +18216,12 @@ fn scan_module_level_fixture_bindings(
                             &summary.known_non_fixture_values,
                             &fixture_bindings,
                         );
-                        if !worker_constants.contains(&lhs)
+                        let ordinary_instance = !stmt.contains(';')
+                            && line_numbers
+                                .get(line_idx)
+                                .is_some_and(|line| ordinary_instances.contains(line));
+                        if !ordinary_instance
+                            && !worker_constants.contains(&lhs)
                             && (rhs_has_exec
                                 || expr_has_non_benign_call(
                                     rhs_clean,
@@ -22065,6 +21965,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
             combined.has_unresolved_wildcard_or_plugin |= sub.has_unresolved_wildcard_or_plugin;
             combined.has_conftest_plugin_registration |= sub.has_conftest_plugin_registration;
             combined.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
+            combined.generated_package_scope |= sub.generated_package_scope;
             combined.has_pytest_asyncio_plugin |= sub.has_pytest_asyncio_plugin;
             combined.has_anyio_plugin |= sub.has_anyio_plugin;
             combined
@@ -22105,7 +22006,7 @@ fn pytest_version_probe_cache() -> &'static RwLock<HashMap<String, bool>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn parse_major_minor_version_str(raw: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_major_minor_version_str(raw: &str) -> Option<(u32, u32)> {
     let trimmed = raw
         .trim()
         .trim_matches(|c| c == '\'' || c == '"' || c == ' ');
@@ -22119,7 +22020,7 @@ fn parse_major_minor_version_str(raw: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-fn parse_pytest_version_py(text: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_pytest_version_py(text: &str) -> Option<(u32, u32)> {
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if (line.starts_with("__version__") || line.starts_with("version "))
@@ -24715,6 +24616,7 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut autouse_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut all_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut enclosing_package_dirs: Vec<String> = Vec::new();
+        let mut generated_package_scope = root_plugin_summary.generated_package_scope;
         let mut has_conftest_plugin_registration =
             root_plugin_summary.has_conftest_plugin_registration;
         let mut has_dynamic_startup_hook = root_plugin_summary.has_dynamic_startup_hook;
@@ -24761,6 +24663,7 @@ fn resolve_effective_conftest_module_scope<'a>(
             has_unresolved_wildcard_or_plugin |= summary.has_unresolved_wildcard_or_plugin;
             has_conftest_plugin_registration |= summary.has_conftest_plugin_registration;
             has_dynamic_startup_hook |= summary.has_dynamic_startup_hook;
+            generated_package_scope |= summary.generated_package_scope;
             unresolved_imported_names.extend(summary.unresolved_imported_names.iter().cloned());
             if let Some(ref pkg_rel) = pkg_dir_rel {
                 enclosing_package_dirs.push(pkg_rel.clone());
@@ -24787,7 +24690,14 @@ fn resolve_effective_conftest_module_scope<'a>(
             }
             all_defs.extend(summary.defs.iter().cloned());
         }
-        if has_conftest_plugin_registration {
+        if generated_package_scope {
+            // Like a test-level parametrize marker, pytest_generate_tests can
+            // change request.scope without changing the registered fixturedef.
+            grouping
+                .confirmed_roots
+                .extend(enclosing_package_dirs.iter().cloned());
+        }
+        if has_conftest_plugin_registration || generated_package_scope {
             autouse_package_roots.extend(enclosing_package_dirs.iter().cloned());
             all_package_roots.extend(enclosing_package_dirs.iter().cloned());
         }
@@ -24991,10 +24901,12 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
     let cfg = &effective.config;
     let doctest_modules = effective.doctest_modules;
     let doctest_globs = &effective.doctest_globs;
-    // Lazily initialize `GitIgnoreMatcher::for_repo` on the first directory target so explicit
-    // file targets avoid spawning `git ls-files --cached -z` (#194 D3).
-    let mut gitignore_slot: Option<Option<GitIgnoreMatcher>> = None;
-
+    // Git exclusions are independent of pytest collection. In particular,
+    // ignored environments can have arbitrary names, e.g. env/ or tools/dev/.
+    let skip_environment = |dir: &Path| {
+        !effective.collect_in_virtualenv
+            && (dir.join("pyvenv.cfg").is_file() || dir.join("conda-meta/history").is_file())
+    };
     let mut seen = BTreeMap::<String, PathBuf>::new();
     let mut explicit_file_targets: BTreeSet<String> = resolved
         .whole_files
@@ -25081,26 +24993,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
             {
                 continue;
             }
-            let gitignore: &Option<GitIgnoreMatcher> =
-                &*gitignore_slot.get_or_insert_with(|| GitIgnoreMatcher::for_repo(root_canon));
-            if !target_rel.is_empty()
-                && !is_explicit_dir
-                && gitignore
-                    .as_ref()
-                    .is_some_and(|gi| gi.is_ignored(&lexical_path, true))
-            {
-                continue;
-            }
             let pytest_ignore_root = is_initial_collection_dir.then_some(target_rel.as_str());
-            let is_configured_testpath = effective.explicit_testpaths
-                && !target_rel.is_empty()
-                && cfg.testpaths.iter().any(|tp| {
-                    let norm_tp = pyrn_core::normalize_rel_path(tp);
-                    let norm_tp = norm_tp.trim_end_matches('/');
-                    !norm_tp.is_empty()
-                        && norm_tp != "."
-                        && (target_rel == norm_tp || target_rel.starts_with(&format!("{norm_tp}/")))
-                });
             let mut initial_ancestors = Vec::<PathBuf>::new();
             initial_ancestors.push(root_canon.to_path_buf());
             if let Ok(rel_from_root) = lexical_path.strip_prefix(root_canon) {
@@ -25120,33 +25013,18 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
             } else if !initial_ancestors.contains(&deref_canon) {
                 initial_ancestors.push(deref_canon);
             }
-            let explicit_root_abs = is_explicit_dir.then(|| lexical_path.clone());
-            let initial_root_abs = lexical_path.clone();
             let mut dir_queue: Vec<(PathBuf, String, Vec<PathBuf>)> =
                 vec![(lexical_path, target_rel.clone(), initial_ancestors)];
 
             while let Some((walk_root, rel_prefix, walk_ancestors)) = dir_queue.pop() {
-                let allow_collection_root = is_configured_testpath && walk_root == initial_root_abs;
                 for entry in WalkDir::new(&walk_root)
                     .follow_links(false)
                     .into_iter()
                     .filter_entry(|e| {
                         if e.depth() == 0 {
-                            if allow_collection_root {
-                                return e.file_name().to_str() != Some(".git");
-                            }
-                            return !should_skip_walk_dir(root_canon, e);
+                            return !rel_prefix.split('/').any(protected_collection_dir);
                         }
                         if e.file_type().is_dir() {
-                            let walk_base_depth = if rel_prefix.is_empty() || rel_prefix == "." {
-                                0
-                            } else {
-                                rel_prefix.split('/').filter(|s| !s.is_empty()).count()
-                            };
-                            if should_skip_walk_dir_with_base_depth(&walk_root, walk_base_depth, e)
-                            {
-                                return false;
-                            }
                             let name = e.file_name().to_str().unwrap_or("");
                             let sub = to_rel_posix(&walk_root, e.path());
                             let rel = if rel_prefix.is_empty() || rel_prefix == "." {
@@ -25156,17 +25034,11 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                             } else {
                                 format!("{rel_prefix}/{sub}")
                             };
-                            let gi_blocked = match (&gitignore, &explicit_root_abs) {
-                                (Some(gi), Some(exp_abs)) => {
-                                    gi.is_ignored_below_explicit_dir(e.path(), exp_abs, true)
-                                }
-                                (Some(gi), None) => gi.is_ignored(e.path(), true),
-                                (None, _) => false,
-                            };
-                            if cfg.is_ignored(&rel)
+                            if protected_collection_dir(name)
+                                || cfg.is_ignored(&rel)
                                 || cfg.is_pytest_dir_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
-                                || gi_blocked
+                                || skip_environment(e.path())
                             {
                                 return false;
                             }
@@ -25199,25 +25071,12 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                         };
                         if meta.is_dir() {
                             let name = entry.file_name().to_str().unwrap_or("");
-                            let sym_depth = rel.split('/').filter(|s| !s.is_empty()).count();
-                            if pyrn_core::tree::should_skip_repo_dir(
-                                entry.path(),
-                                name,
-                                sym_depth.max(1),
-                            ) || cfg.is_ignored(&rel)
+                            if protected_collection_dir(name)
+                                || cfg.is_ignored(&rel)
                                 || cfg.is_pytest_dir_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
+                                || skip_environment(entry.path())
                             {
-                                continue;
-                            }
-                            let gi_blocked = match (&gitignore, &explicit_root_abs) {
-                                (Some(gi), Some(exp_abs)) => {
-                                    gi.is_ignored_below_explicit_dir(entry.path(), exp_abs, true)
-                                }
-                                (Some(gi), None) => gi.is_ignored(entry.path(), true),
-                                (None, _) => false,
-                            };
-                            if gi_blocked {
                                 continue;
                             }
                             let target_canon = clean_canonical_path(
@@ -25271,28 +25130,19 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 )
                             })
                             && is_candidate_custom_collector_file(entry.path(), &rel);
-                        if matches_py || matches_doctest || matches_custom {
-                            let gi_file_blocked = match (&gitignore, &explicit_root_abs) {
-                                (Some(gi), Some(exp_abs)) => {
-                                    gi.is_ignored_below_explicit_dir(entry.path(), exp_abs, false)
-                                }
-                                (Some(gi), None) => gi.is_ignored(entry.path(), false),
-                                (None, _) => false,
-                            };
-                            if !cfg.is_ignored(&rel)
-                                && !cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
-                                && !cfg.has_norecursedir_ancestor_below(
-                                    &rel,
-                                    std::slice::from_ref(&target_rel),
-                                )
-                                && !gi_file_blocked
-                            {
-                                if matches_custom {
-                                    custom_dir_candidates.insert(normalize_rel_path(&rel));
-                                }
-                                seen.entry(rel)
-                                    .or_insert_with(|| entry.path().to_path_buf());
+                        if (matches_py || matches_doctest || matches_custom)
+                            && !cfg.is_ignored(&rel)
+                            && !cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
+                            && !cfg.has_norecursedir_ancestor_below(
+                                &rel,
+                                std::slice::from_ref(&target_rel),
+                            )
+                        {
+                            if matches_custom {
+                                custom_dir_candidates.insert(normalize_rel_path(&rel));
                             }
+                            seen.entry(rel)
+                                .or_insert_with(|| entry.path().to_path_buf());
                         }
                     }
                 }
@@ -25678,6 +25528,9 @@ fn discover_test_files_inner(
             addopts: env.addopts,
             plugins: env.plugins,
             pythonpath: env.pythonpath,
+            invocation_dir: env
+                .env_map
+                .and_then(|map| crate::env_fp::env_get(map, crate::env_fp::INVOCATION_DIR_KEY)),
         },
         addopts_overrides_pythonpath,
     );
@@ -26649,34 +26502,19 @@ fn marker_excluded_by_expr(expr: &str, marker: &str) -> bool {
     }
 }
 
-fn should_skip_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
-    should_skip_walk_dir_with_base_depth(root, 0, entry)
+// Repository indexing may prune build artifacts, but pytest can collect tests
+// under those names. Keep collection independent of the index's heuristics.
+fn protected_collection_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git") || name == "__pycache__"
 }
 
-fn should_skip_walk_dir_with_base_depth(
-    root: &Path,
-    base_depth: usize,
-    entry: &walkdir::DirEntry,
-) -> bool {
-    if !entry.file_type().is_dir() {
-        return false;
-    }
-    let Ok(rel) = entry.path().strip_prefix(root) else {
-        return false;
-    };
-    let mut cur = root.to_path_buf();
-    let mut depth = base_depth;
-    for comp in rel.components() {
-        if let std::path::Component::Normal(seg) = comp {
-            cur.push(seg);
-            depth += 1;
-            let name = seg.to_str().unwrap_or("");
-            if pyrn_core::tree::should_skip_repo_dir(&cur, name, depth) {
-                return true;
-            }
-        }
-    }
-    false
+// Fingerprint ordinary imports even outside the collection roots. Only keep
+// an index exclusion when pytest also skips it, so a formerly hidden test
+// cannot change under a warm worker without invalidating discovery.
+fn skip_fingerprint_dir(config: &PyrnConfig, path: &Path, name: &str, depth: usize) -> bool {
+    protected_collection_dir(name)
+        || (pyrn_core::tree::should_skip_repo_dir(path, name, depth)
+            && config.is_norecursedir(name, None))
 }
 
 const MAX_SINGLE_PARAMETRIZE_CASES: usize = 4096;
@@ -27207,7 +27045,14 @@ pub fn compute_migrations_hash(project_root: &Path, python_exe: &str) -> String 
     let mut files = Vec::new();
     for entry in WalkDir::new(project_root)
         .into_iter()
-        .filter_entry(|e| !should_skip_walk_dir(project_root, e))
+        .filter_entry(|e| {
+            !e.file_type().is_dir()
+                || !pyrn_core::tree::should_skip_repo_dir(
+                    e.path(),
+                    e.file_name().to_str().unwrap_or(""),
+                    e.depth(),
+                )
+        })
         .flatten()
     {
         let is_file = entry.file_type().is_file()
@@ -27501,6 +27346,7 @@ pub(crate) fn collect_configured_report_output_paths_with_env(
             addopts: env_addopts,
             plugins: None,
             pythonpath: None,
+            invocation_dir: None,
         },
         false,
     );
@@ -27755,7 +27601,7 @@ fn scan_repo_fingerprint_impl(
                 } else {
                     e.depth() + 1
                 };
-                if pyrn_core::tree::should_skip_repo_dir(e.path(), name, depth_from_root) {
+                if skip_fingerprint_dir(config, e.path(), name, depth_from_root) {
                     return false;
                 }
                 if !excluded_rels.is_empty() {
@@ -27804,7 +27650,7 @@ fn scan_repo_fingerprint_impl(
                 };
                 if meta.is_dir() {
                     let name = entry.file_name().to_str().unwrap_or("");
-                    if pyrn_core::tree::should_skip_repo_dir(path, name, entry.depth()) {
+                    if skip_fingerprint_dir(config, path, name, entry.depth()) {
                         continue;
                     }
                     let target_canon = clean_canonical_path(
@@ -28102,6 +27948,32 @@ pub fn diff_changed_test_files(prev: &RepoFingerprint, curr: &RepoFingerprint) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_scope_evidence_distinguishes_delegation_from_direct_generators() {
+        for source in [
+            "from helpers import pytest_generate_tests",
+            "def pytest_generate_tests(metafunc): configure(metafunc)",
+            "@cases('db', [1], indirect=True, scope='package')\ndef test_db(db): pass",
+            "pytest.register_fixture(name='db', func=db, node=owner, scope=choose_scope())",
+        ] {
+            assert!(
+                parametrization_scopes(source).package_or_unknown,
+                "{source}"
+            );
+        }
+        for source in [
+            "def pytest_generate_tests(metafunc): metafunc.parametrize('data', [1])",
+            "def pytest_generate_tests(metafunc): metafunc.parametrize('data', [1], scope='function')",
+            "@cases('db', [1], indirect=True, scope='session')\ndef test_db(db): pass",
+            "pytest.register_fixture(name='db', func=db, node=owner, scope='module')",
+        ] {
+            assert!(
+                !parametrization_scopes(source).package_or_unknown,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn discovers_both_prefix_and_suffix_test_files() {
@@ -28439,7 +28311,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_migrations_and_fingerprint_preserve_target_packages_and_skip_root_build_dirs() {
+    fn discovery_and_fingerprints_distinguish_pytest_defaults_from_explicit_build_targets() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let write = |rel: &str, body: &str| {
@@ -28467,24 +28339,24 @@ mod tests {
             "tests/site/test_site.py",
             "def test_site():\n    assert True\n",
         );
-        // Root build directories (without `__init__.py`) MUST be skipped everywhere, including
-        // when targeted explicitly at walk depth 0 (staying in sync with `scan_repo_fingerprint`).
-        write("target/debug/test_ignored.py", "def test_bad(): pass\n");
-        write("build/test_build_ignored.py", "def test_bad(): pass\n");
-        write("build/sub/test_sub_ignored.py", "def test_bad(): pass\n");
+        // Pytest recurses into target/ by default. build/ is excluded from
+        // recursive collection, but initial paths take precedence.
+        write("target/debug/test_generated.py", "def test_bad(): pass\n");
+        write("build/test_build.py", "def test_bad(): pass\n");
+        write("build/sub/test_sub.py", "def test_bad(): pass\n");
 
         let cfg = PyrnConfig::default();
         for targets in [vec!["tests".to_owned()], vec![".".to_owned()]] {
             let files = discover_test_files(root, &targets, None, &cfg).unwrap();
             let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
-            assert_eq!(
-                rels,
-                vec![
-                    "tests/site/test_site.py",
-                    "tests/target/test_attestation.py"
-                ],
-                "targets={targets:?} should discover tests/target and tests/site while skipping root build/target dirs"
-            );
+            let mut expected = vec![
+                "tests/site/test_site.py",
+                "tests/target/test_attestation.py",
+            ];
+            if targets[0] == "." {
+                expected.insert(0, "target/debug/test_generated.py");
+            }
+            assert_eq!(rels, expected, "targets={targets:?}");
         }
         let target_only =
             discover_test_files(root, &["tests/target".to_owned()], None, &cfg).unwrap();
@@ -28495,12 +28367,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tests/target/test_attestation.py"]
         );
-        for skipped_target in ["build", "build/sub", "target"] {
-            let skipped =
-                discover_test_files(root, &[skipped_target.to_owned()], None, &cfg).unwrap();
-            assert!(
-                skipped.is_empty(),
-                "explicit root build target '{skipped_target}' must stay skipped to match scan_repo_fingerprint"
+        for (target, expected) in [
+            (
+                "build",
+                vec!["build/sub/test_sub.py", "build/test_build.py"],
+            ),
+            ("build/sub", vec!["build/sub/test_sub.py"]),
+            ("target", vec!["target/debug/test_generated.py"]),
+        ] {
+            let files = discover_test_files(root, &[target.to_owned()], None, &cfg).unwrap();
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|f| f.rel_path.as_str())
+                    .collect::<Vec<_>>(),
+                expected
             );
         }
 
@@ -28512,7 +28393,12 @@ mod tests {
                 .contains_key("tests/target/test_attestation.py")
         );
         assert!(fp_v1.test_files.contains_key("tests/site/test_site.py"));
-        assert!(!fp_v1.test_files.contains_key("build/test_build_ignored.py"));
+        assert!(
+            fp_v1
+                .test_files
+                .contains_key("target/debug/test_generated.py")
+        );
+        assert!(!fp_v1.test_files.contains_key("build/test_build.py"));
 
         write(
             "src/demo/target/models.py",
@@ -28527,6 +28413,47 @@ mod tests {
         assert_ne!(
             fp_v1.core_epoch, fp_v2.core_epoch,
             "scan_repo_fingerprint must include src/demo/target/models.py"
+        );
+    }
+
+    #[test]
+    fn configured_run_targets_distinguish_pytest_values_switches_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unknown = split_shell_tokens("--pyargs --demo-flag pkg.test_mod");
+        assert!(configured_run_targets(root, &[&unknown], None, vec![]).is_err());
+        let args = split_shell_tokens(
+            "-qk test_name -ra -m 'not slow' -vn 2 --strict-markers --cov src --cov-report term --cov-fail-under 80 --ignore skip --junitxml reports/x.xml extra",
+        );
+        assert_eq!(
+            configured_run_targets(root, &[&args], None, vec![]).unwrap(),
+            ["extra"]
+        );
+        let bare = split_shell_tokens("--cov");
+        let env = split_shell_tokens("-qvx --strict-config 'other tests' -- cases.py::test_x");
+        let plugin = split_shell_tokens("--case sample -v more_tests");
+        assert_eq!(
+            configured_run_targets(
+                root,
+                &[&bare, &env, &plugin],
+                Some("pkg"),
+                vec!["pkg/more".into()]
+            )
+            .unwrap(),
+            [
+                "pkg/other tests",
+                "pkg/cases.py::test_x",
+                "pkg/more_tests",
+                "pkg/more"
+            ]
+        );
+        let config: toml::Table =
+            toml::from_str("addopts = ['--ignore', 'my docs/src', '--strict-markers', 'my tests']")
+                .unwrap();
+        let args = extract_toml_addopts_tokens(config.get("addopts"));
+        assert_eq!(
+            configured_run_targets(root, &[&args], None, vec![]).unwrap(),
+            ["my tests"]
         );
     }
 
@@ -29911,6 +29838,7 @@ mod tests {
                 addopts: None,
                 plugins: None,
                 pythonpath: Some(&abs_src),
+                invocation_dir: None,
             },
             false,
         );
@@ -30241,6 +30169,7 @@ mod tests {
         let sample = ConftestFixtureSummary {
             grouping: grouping::Evidence::default(),
             xdist_worker_unreferenced: false,
+            generated_package_scope: false,
             defs: vec![ConftestFixtureDef {
                 name: "resource".to_owned(),
                 binding_name: "resource".to_owned(),

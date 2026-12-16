@@ -16,10 +16,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 /// Embedded unified Python worker source (keeps the Rust library/binary 100% self-contained).
-pub const EMBEDDED_WORKER_PY: &str = include_str!("../python/pyrn_worker.py");
+pub const EMBEDDED_WORKER_PY: &str = include_str!(concat!(env!("OUT_DIR"), "/pyrn_worker.py"));
 
 /// Embedded standalone pytest dynamic trace plugin source.
-pub const EMBEDDED_TRACE_PLUGIN_PY: &str = include_str!("../python/pytest_pyrn_trace.py");
+pub const EMBEDDED_TRACE_PLUGIN_PY: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/pytest_pyrn_trace.py"));
 
 /// Env vars stripped from every worker to eliminate xdist/pytest/ambient bleed.
 /// Note: `PYTEST_ADDOPTS` is intentionally NOT stripped here; it is sanitized via
@@ -2140,14 +2141,15 @@ fn allocate_port_block() -> (u16, u16) {
     (port_start, port_start.saturating_add(PORT_BLOCK_SIZE - 1))
 }
 
-impl CacheLayout {
-    pub fn prepare(
-        cache_base: Option<&Path>,
-        role: SlotRole,
-        project_root: &Path,
-        python_exe: &str,
-        migrations_hash: &str,
-    ) -> Result<Self> {
+struct ProjectCache {
+    project_canon: PathBuf,
+    project_fp: String,
+    project_dir: PathBuf,
+    cas_db_path: PathBuf,
+}
+
+impl ProjectCache {
+    fn prepare(cache_base: Option<&Path>, role: SlotRole, project_root: &Path) -> Result<Self> {
         let (base, is_default_base) = match cache_base {
             // Workers run from the checkout, which may differ from the caller's cwd.
             Some(p) => (
@@ -2165,6 +2167,92 @@ impl CacheLayout {
             .to_hex()
             .as_str()[..16]
             .to_owned();
+
+        let role_dir = base.join(role.as_str());
+        let project_dir = role_dir.join(&project_fp);
+        #[cfg(unix)]
+        {
+            if is_default_base {
+                if let Some(parent) = base.parent() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("create default cache parent {}", parent.display())
+                    })?;
+                }
+                ensure_private_user_dir(&base)?;
+            } else {
+                create_private_dir_recursive(&base)?;
+            }
+            ensure_private_user_dir(&role_dir)?;
+            ensure_private_user_dir(&project_dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&project_dir)
+                .with_context(|| format!("create isolated cache dir {}", project_dir.display()))?;
+        }
+
+        let cas_db_path = if !is_default_base {
+            role_dir.join("cas_cache.sqlite3")
+        } else if let Some((common_dir, repo_prefix)) =
+            pyrn_core::git_shared_repo_identity(&project_canon)
+        {
+            let mut cas_h = blake3::Hasher::new();
+            cas_h.update(b"pyrn.shared-cas.v1\0");
+            cas_h.update(common_dir.to_string_lossy().as_bytes());
+            cas_h.update(b"\0");
+            cas_h.update(repo_prefix.as_bytes());
+            let shared_cas_fp = cas_h.finalize().to_hex().as_str()[..16].to_owned();
+            let shared_cas_root = role_dir.join("shared-cas");
+            let shared_cas_dir = shared_cas_root.join(&shared_cas_fp);
+            #[cfg(unix)]
+            {
+                ensure_private_user_dir(&shared_cas_root)?;
+                ensure_private_user_dir(&shared_cas_dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&shared_cas_dir).with_context(|| {
+                    format!("create shared CAS cache dir {}", shared_cas_dir.display())
+                })?;
+            }
+            shared_cas_dir.join("cas_cache.sqlite3")
+        } else {
+            project_dir.join("cas_cache.sqlite3")
+        };
+
+        Ok(Self {
+            project_canon,
+            project_fp,
+            project_dir,
+            cas_db_path,
+        })
+    }
+}
+
+impl CacheLayout {
+    /// A CAS database is shared across interpreters. Cache maintenance does not
+    /// require a Python environment or a published worker script.
+    pub fn prepare_cas_db_path(
+        cache_base: Option<&Path>,
+        role: SlotRole,
+        project_root: &Path,
+    ) -> Result<PathBuf> {
+        Ok(ProjectCache::prepare(cache_base, role, project_root)?.cas_db_path)
+    }
+
+    pub fn prepare(
+        cache_base: Option<&Path>,
+        role: SlotRole,
+        project_root: &Path,
+        python_exe: &str,
+        migrations_hash: &str,
+    ) -> Result<Self> {
+        let ProjectCache {
+            project_canon,
+            project_fp,
+            project_dir,
+            cas_db_path,
+        } = ProjectCache::prepare(cache_base, role, project_root)?;
 
         // Runtime fingerprint (OS + ARCH + parent-canonicalized python_exe preserving leaf) is
         // stable across code/conftest/migration edits AND separator/casing spellings while keeping
@@ -2188,31 +2276,12 @@ impl CacheLayout {
         env_h.update(migrations_hash.as_bytes());
         let env_fingerprint = env_h.finalize().to_hex().to_string();
 
-        let role_dir = base.join(role.as_str());
-        let project_dir = role_dir.join(&project_fp);
         let runtime_dir = project_dir.join(runtime_short);
         #[cfg(unix)]
-        {
-            if is_default_base {
-                if let Some(parent) = base.parent() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("create default cache parent {}", parent.display())
-                    })?;
-                }
-                ensure_private_user_dir(&base)?;
-            } else {
-                create_private_dir_recursive(&base)?;
-            }
-            ensure_private_user_dir(&role_dir)?;
-            ensure_private_user_dir(&project_dir)?;
-            ensure_private_user_dir(&runtime_dir)?;
-        }
+        ensure_private_user_dir(&runtime_dir)?;
         #[cfg(not(unix))]
-        {
-            let _ = is_default_base;
-            fs::create_dir_all(&runtime_dir)
-                .with_context(|| format!("create isolated cache dir {}", runtime_dir.display()))?;
-        }
+        fs::create_dir_all(&runtime_dir)
+            .with_context(|| format!("create isolated cache dir {}", runtime_dir.display()))?;
 
         // Materialize and integrity-verify versioned embedded worker script outside target repo.
         let worker_digest = blake3::hash(EMBEDDED_WORKER_PY.as_bytes());
@@ -2259,34 +2328,6 @@ impl CacheLayout {
         let timings_path = project_dir.join("timings.json");
         let last_failed_path = project_dir.join("last_failed.json");
         let daemon_state_path = runtime_dir.join("daemon.json");
-        let cas_db_path = if !is_default_base {
-            role_dir.join("cas_cache.sqlite3")
-        } else if let Some((common_dir, repo_prefix)) =
-            pyrn_core::git_shared_repo_identity(&project_canon)
-        {
-            let mut cas_h = blake3::Hasher::new();
-            cas_h.update(b"pyrn.shared-cas.v1\0");
-            cas_h.update(common_dir.to_string_lossy().as_bytes());
-            cas_h.update(b"\0");
-            cas_h.update(repo_prefix.as_bytes());
-            let shared_cas_fp = cas_h.finalize().to_hex().as_str()[..16].to_owned();
-            let shared_cas_root = role_dir.join("shared-cas");
-            let shared_cas_dir = shared_cas_root.join(&shared_cas_fp);
-            #[cfg(unix)]
-            {
-                ensure_private_user_dir(&shared_cas_root)?;
-                ensure_private_user_dir(&shared_cas_dir)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir_all(&shared_cas_dir).with_context(|| {
-                    format!("create shared CAS cache dir {}", shared_cas_dir.display())
-                })?;
-            }
-            shared_cas_dir.join("cas_cache.sqlite3")
-        } else {
-            project_dir.join("cas_cache.sqlite3")
-        };
         let default_cov_out_path = runtime_dir.join("coverage").join(".coverage");
 
         Ok(Self {
@@ -2458,15 +2499,23 @@ impl WorkerSandbox {
     /// Apply isolated environment variables to a Tokio child command, selecting an appropriate
     /// `COVERAGE_CORE` when coverage capture is active (respecting explicit caller `COVERAGE_CORE`,
     /// letting `coverage.py` choose its branch-capable default core under `--cov-branch`, and
-    /// injecting `COVERAGE_CORE=sysmon` by default only when detected Python >= 3.12).
+    /// injecting `COVERAGE_CORE=sysmon` for line coverage on all supported interpreters).
     pub fn apply_env_with_cov_branch(
         &self,
         cmd: &mut tokio::process::Command,
         cov_sysmon: bool,
         cov_branch: bool,
     ) {
+        const LIVE_ADDRESS: &str = "DJANGO_LIVE_TEST_SERVER_ADDRESS";
+        let mut live_address_configured = std::env::var_os(LIVE_ADDRESS).is_some();
         let mut cmd_cov_override: Option<Option<String>> = None;
         for (k, v) in cmd.as_std().get_envs() {
+            // An explicit env_remove must also beat our per-worker default.
+            if k == LIVE_ADDRESS
+                || cfg!(windows) && k.to_string_lossy().eq_ignore_ascii_case(LIVE_ADDRESS)
+            {
+                live_address_configured = true;
+            }
             if k.to_string_lossy().eq_ignore_ascii_case("COVERAGE_CORE") {
                 cmd_cov_override = Some(
                     v.map(|os_v| os_v.to_string_lossy().trim().to_owned())
@@ -2481,17 +2530,6 @@ impl WorkerSandbox {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty()),
         };
-        let python_has_sysmon = if cov_sysmon && explicit_cov_core.is_none() && !cov_branch {
-            let prog = cmd.as_std().get_program().to_string_lossy().into_owned();
-            let cwd = cmd
-                .as_std()
-                .get_current_dir()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            python_supports_sys_monitoring(&cwd, &prog)
-        } else {
-            false
-        };
         for key in STRIPPED_ENV_KEYS {
             cmd.env_remove(key);
         }
@@ -2503,18 +2541,21 @@ impl WorkerSandbox {
         }
         cmd.env("PYTHONFAULTHANDLER", "1");
         cmd.env("PYTHONUNBUFFERED", "1");
-        cmd.env("PYTHONUTF8", "1");
+        // The protocol already uses UTF-8 sockets. Let Python choose its own
+        // default text encoding, including on legacy Windows code pages.
         cmd.env("PYRN_WORKER_ID", &self.worker_id);
         cmd.env("PYRN_PORT_START", self.port_start.to_string());
         cmd.env("PYRN_PORT_END", self.port_end.to_string());
-        cmd.env(
-            "DJANGO_LIVE_TEST_SERVER_ADDRESS",
-            format!("127.0.0.1:{}-{}", self.port_start, self.port_end),
-        );
+        if !live_address_configured {
+            cmd.env(
+                LIVE_ADDRESS,
+                format!("127.0.0.1:{}-{}", self.port_start, self.port_end),
+            );
+        }
         if cov_sysmon {
             if let Some(core) = explicit_cov_core {
                 cmd.env("COVERAGE_CORE", core);
-            } else if !cov_branch && python_has_sysmon {
+            } else if !cov_branch {
                 cmd.env("COVERAGE_CORE", "sysmon");
             }
             if let Some(ref cov_file) = self.cov_data_file {
@@ -2522,47 +2563,6 @@ impl WorkerSandbox {
             }
         }
     }
-}
-
-pub(crate) fn parse_major_minor_version(raw: &str) -> Option<(u32, u32)> {
-    let trimmed = raw.trim();
-    let mut parts = trimmed.split('.');
-    let maj: u32 = parts.next()?.trim().parse().ok()?;
-    let min_raw = parts.next()?.trim();
-    let min_digits: String = min_raw.chars().take_while(char::is_ascii_digit).collect();
-    let min: u32 = min_digits.parse().ok()?;
-    Some((maj, min))
-}
-
-fn parse_python_stem_version_hint(python_exe: &str) -> Option<(u32, u32)> {
-    let stem = Path::new(python_exe).file_stem()?.to_str()?;
-    let lower = stem.to_ascii_lowercase();
-    let rest = lower.strip_prefix("python")?;
-    if let Some((maj_s, min_s)) = rest.split_once('.') {
-        let maj: u32 = maj_s.parse().ok()?;
-        let min_digits: String = min_s.chars().take_while(char::is_ascii_digit).collect();
-        let min: u32 = min_digits.parse().ok()?;
-        return Some((maj, min));
-    }
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.len() >= 2 && digits.starts_with('3') {
-        let maj: u32 = digits[..1].parse().ok()?;
-        let min: u32 = digits[1..].parse().ok()?;
-        return Some((maj, min));
-    }
-    None
-}
-
-/// Return `true` when `python_exe` is detected to be Python `>= 3.12` (providing PEP 669
-/// `sys.monitoring` and `COVERAGE_CORE=sysmon`). Fails safe (`false`) on Python `< 3.12`
-/// or unknown versions so `coverage.py` selects its supported default core instead of raising.
-#[must_use]
-pub(crate) fn python_supports_sys_monitoring(project_root: &Path, python_exe: &str) -> bool {
-    let ver = crate::env_fp::resolve_python_version_fast(project_root, python_exe, None);
-    if let Some((maj, min)) = parse_major_minor_version(&ver) {
-        return (maj, min) >= (3, 12);
-    }
-    parse_python_stem_version_hint(python_exe).is_some_and(|(maj, min)| (maj, min) >= (3, 12))
 }
 
 impl Drop for WorkerSandbox {
@@ -3085,7 +3085,12 @@ async fn invoke_coverage_batch(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let (spec_json, suppress_default_term) = serialize_cov_specs_json(project_root, specs)?;
+    // Coverage.py resolves its default configuration, sources and report
+    // destinations relative to the caller, just like the worker capturing
+    // the shards. A parent pytest.ini need not own the coverage threshold.
+    let report_dir = crate::env_fp::env_get(env_overrides, crate::env_fp::INVOCATION_DIR_KEY)
+        .map_or_else(|| project_root.to_owned(), |dir| project_root.join(dir));
+    let (spec_json, suppress_default_term) = serialize_cov_specs_json(&report_dir, specs)?;
 
     let pycache_prefix = prepare_pycache_prefix(python_exe, project_root).ok();
     let selective = pycache_prefix.is_some()
@@ -3112,18 +3117,17 @@ async fn invoke_coverage_batch(
     cmd.arg("-c")
         .arg(COVERAGE_BATCH_PY)
         .arg(req_payload.to_string())
-        .current_dir(project_root)
+        .current_dir(report_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     for (k, v) in env_overrides {
-        if v == crate::supervisor::ENV_REMOVE_SENTINEL {
+        if k == crate::env_fp::INVOCATION_DIR_KEY || v == crate::supervisor::ENV_REMOVE_SENTINEL {
             cmd.env_remove(k);
         } else {
             cmd.env(k, v);
         }
     }
     cmd.env("COVERAGE_FILE", data_file)
-        .env("PYTHONUTF8", "1")
         .env_remove("PYTHONDONTWRITEBYTECODE");
     if let Some(ref pycache) = pycache_prefix {
         cmd.env("PYTHONPYCACHEPREFIX", pycache);
@@ -3534,6 +3538,35 @@ pub fn generate_auth_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_keeps_explicit_environment_removals_and_default_live_server_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = WorkerSandbox::create(dir.path(), 0, "w0", None).unwrap();
+        let key = "DJANGO_LIVE_TEST_SERVER_ADDRESS";
+        let mut cmd = tokio::process::Command::new("python");
+        sandbox.apply_env(&mut cmd, false);
+        let vars: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+        assert!(!vars.contains_key(std::ffi::OsStr::new("PYTHONUTF8")));
+        let address = format!("127.0.0.1:{}-{}", sandbox.port_start, sandbox.port_end);
+        assert_eq!(
+            vars.get(std::ffi::OsStr::new(key)).copied().flatten(),
+            std::env::var_os(key)
+                .is_none()
+                .then_some(std::ffi::OsStr::new(&address))
+        );
+
+        let mut cmd = tokio::process::Command::new("python");
+        cmd.env_remove(key).env_remove("PYTHONUTF8");
+        sandbox.apply_env(&mut cmd, false);
+        for removed in [key, "PYTHONUTF8"] {
+            assert!(
+                cmd.as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == removed && v.is_none())
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -4035,7 +4068,7 @@ mod tests {
             .chain(["python".to_owned(), "python3".to_owned()])
             .find(|cand| {
                 std::process::Command::new(cand)
-                    .args(["-c", "import sys; assert sys.version_info >= (3, 9)"])
+                    .args(["-c", "import sys; assert sys.version_info >= (3, 12)"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status()
@@ -4254,7 +4287,7 @@ finally:
             .chain(["python".to_owned(), "python3".to_owned()])
             .find(|cand| {
                 std::process::Command::new(cand)
-                    .args(["-c", "import sys; assert sys.version_info >= (3, 9)"])
+                    .args(["-c", "import sys; assert sys.version_info >= (3, 12)"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status()

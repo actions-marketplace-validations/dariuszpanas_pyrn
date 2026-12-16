@@ -13,7 +13,10 @@
 
 Each worker boots a single persistent `pytest.Config` and `pytest.Session` once at process startup (deferring heavy stdlib imports and skipping redundant `determine_setup()` calls for faster boot):
 
-- Launches pytest internally with `-p no:cacheprovider -p no:xdist -p no:xdist.looponfail -p no:cov --rootdir <project_root> --confcutdir <project_root>`, plus `--basetemp <worker_tmp>/t`, optional `-c <config_file>`, optional `-m <markers>`, and any extra pytest args. Project `addopts` and `PYTEST_ADDOPTS` are **preserved** with single-application semantics: `_compute_sanitized_addopts_override` and `sanitize_pytest_addopts` strip only conflicting worker-plugin, sandbox, or shared-output flags (`xdist` 2.x/3.x including `--maxschedchunk` and `--testrunuid`, `pytest-cov`, `cacheprovider`, worker-owned `--basetemp`, conflicting `-p` disabled-plugin flags, `--junitxml`, `--junit-xml`, `--junit-prefix`), preserve quoted empty tokens (`-k ""`, `-m ''`), suppress `os.environ["PYTEST_ADDOPTS"]` during pytest config boot when Rust already forwarded sanitized tokens (restoring it afterward for tests), and let explicit CLI flags take precedence over `PYTEST_ADDOPTS`.
+- Each worker passes a project root, a configuration boundary and its own temporary directory to pytest. PyRN applies project `addopts`, `PYTEST_ADDOPTS` and explicit options in that order. It handles shared outputs such as coverage and JUnit XML centrally. It disables xdist scheduling inside workers.
+- Workers expose pytest's `cache` fixture and `pytestconfig.cache` using the configured cache directory. Mutable pytest cache reads prevent result reuse. PyRN manages last-failed state and avoids rewriting pytest's shared node ID list from a partial collection.
+- For `--stepwise`, use pytest's `addopts` or `pyrn run -- --stepwise`. PyRN runs one ordered pytest collection and bypasses impact selection and result caching so pytest can resume at the first failure.
+- Explicit `PYTHONUTF8` settings are preserved. With pytest's `--import-mode=importlib`, install the project or configure its Python path as you would for pytest.
 - Pre-loads a canonicalized concrete file anchor from `find_conftest_seed_dir` (`<lca_conftest_dir>/conftest.py`, a root config file, or an ephemeral `_seed` anchor when no shared ancestor `conftest.py` applies—never falling back to an unrelated sibling test leaf) scoped to the targeted files' LCA directory once during `pytest_sessionstart`, amortizing interpreter startup, `django.setup()`, and session-scoped fixtures without preloading unrelated broken sibling or child `test*/conftest.py` directories (and avoiding duplicate loads on symlinked roots or Windows 8.3 short paths).
 - **`O(N)` incremental collection filtering (`_WorkerPlugin.pytest_ignore_collect`)**: restricts each incremental `session.perform_collect(args=paths, genitems=True)` to the requested target files (including built-in `doctest_glob` `test*.txt` / `--doctest-glob` files, fail-closed custom `pytest_collect_file` non-`.py` targets, cycle-safe symlinked test files and directories preserving lexical repository-relative nodeids, and explicitly targeted gitignored CLI directories) and their ancestor packages/directories, eliminating `O(N^2)` sibling directory re-scans while preserving `conftest.py`, package, nested directory, and nodeid parity. `_has_unverified_collection_hooks()` is cached per worker keyed by the active plugin set, and worker working directory (`os.chdir(project_root)`) is reset before each unit.
 - **Session keep-alive and teardown error propagation**: A synthetic `_KeepAliveItem` (`__pyrn_session_keepalive__`) attached to `session` is passed to `session._setupstate.teardown_exact(keepalive_sentinel)` after every work unit. Function, class, and module fixtures tear down cleanly between units while session-scoped fixtures stay alive; on graceful shutdown, `pyrn` passes the real `exitstatus` to `pytest_sessionfinish` (never passing `ExitCode.INTERRUPTED` on collection errors or when `TerminalReporter._keyboardinterrupt_memo is None`) and surfaces any session-fixture teardown failure in `RunReport` and the CLI exit code.
@@ -99,13 +102,28 @@ cache hit encounters a worker that requires finalization, `pyrn` reruns the sele
 the cache exclusions. `RunReport.session_finalization_required` records this condition. The cache
 identity excludes entries produced before the session completion contract.
 
-With `--no-logfire`, the installed Logfire `pytest_sessionfinish` hook can retain CAS eligibility
-when its early return and pytest option lookup are verified and no session fixture teardown
-can change the option. Active or unrecognized Logfire completion hooks require finalization.
-On the verified CPython 3.12 and pytest 9.1.1 implementation, this also covers stock
-`tmp_path_factory` cleanup when its only pending work is worker trace cleanup, already-finished
-`tmp_path` callbacks, and pytest's built-in teardown display hook with display disabled. Custom
-post-finalizer hooks and unverified teardown still require finalization.
+Options such as `--no-logfire` can leave the plugin's `pytest_sessionfinish`
+hook installed. PyRN still finalizes those sessions and skips result reuse.
+
+Between daemon requests PyRN checks for imports under temporary environment
+changes and mutations of retained conftest objects. A worker with a detected
+change is replaced before the next request. Checks include private conftest
+variables, mutable buffers, ordinary local instances, and the defaults and
+closure variables of local functions.
+
+Compiled regular expressions, fixed time zones, `Decimal`, `UUID` and enum
+constants can stay warm. PyRN checks imported enum class attributes and
+the logger registry, including child loggers, while ignoring routine log-level
+cache updates. It also checks the Python fields of Starlette and FastAPI
+test clients and SQLAlchemy engines. For example, an idle SQLite engine can
+stay warm. A change to client headers or a pool holding a live SQLite connection
+causes the worker to restart before the next request.
+
+Inspection stops at an unsupported object or when a conftest exceeds its
+budget of 4,096 visits, 16 levels or 64 KiB of mutable buffers. In those cases
+PyRN starts a fresh worker for the next request. These checks do not inspect
+arbitrary state inside imported modules or external services. Run without
+`--daemon` when a fresh process is required.
 
 ## Affinity lanes and worker pool sizing
 
@@ -165,11 +183,12 @@ Static impact and cache checks keep their conservative dependencies.
 A literal `pytest_plugins` entry for the installed `pytest_django.plugin` uses the
 same fixture dependencies as the plugin loaded with `-p`.
 
-If an independently scheduled unit encounters an unexpected fixture owned by
-a pytest package, the worker reports a setup error before running the fixture.
-This protects against duplicate setup when application startup installs a fixture
-dynamically. A package fixture that pytest attaches to the session still works
-once per worker.
+PyRN keeps package owners together when `pytest_generate_tests` delegates
+parametrization or a fixture registration can request package scope. If an
+opaque plugin adds a package fixture after scheduling, pytest still runs its
+setup and teardown. PyRN warns that setup may repeat across units and stops
+caching results in that unit from the first affected test onward. It never
+replays completed tests to regroup them.
 
 !!! note "Worker groups in 0.6.0"
     Pyrn keeps files that declare the same `xdist_group("name")` on one worker. Static discovery
@@ -347,13 +366,32 @@ Both hooks clear `django.contrib.contenttypes.models.ContentType.objects` cache 
 Each worker owns a `WorkerSandbox` with RAII cleanup on worker drop:
 
 - **Compact sandbox directory**: `<OS temp>/pr-<uid>/w<slot>-<12hex>` on POSIX (`0700`, UID-verified) or `<OS temp>/pr/w<slot>-<12hex>` on Windows (intentionally `< 48` characters with 48-bit CSPRNG exclusive creation to prevent collisions and Windows 260-character `MAX_PATH` failures under pytest's `tmp_path`), passed as `TMPDIR`, `TEMP`, `TMP`, and pytest `--basetemp <tmp>/t`.
-- **Disjoint port range**: each worker allocates a 100-port block in `[20000..49000)` from a process-seeded atomic cursor with a loopback bind probe so concurrent `pyrn run` invocations do not collide, exported via `PYRN_PORT_START`, `PYRN_PORT_END`, and `DJANGO_LIVE_TEST_SERVER_ADDRESS=127.0.0.1:<start>-<end>`.
+- **Disjoint port range**. Each worker uses a process-seeded atomic cursor
+  and a loopback bind probe to select a 100-port block in `[20000..49000)`.
+  PyRN exports the range through
+  `PYRN_PORT_START` and `PYRN_PORT_END`. It sets
+  `DJANGO_LIVE_TEST_SERVER_ADDRESS=127.0.0.1:<start>-<end>` only when the
+  address is unset. An explicit value or removal takes precedence.
 - **Sanitized / stripped ambient environment variables** (cleaned before spawn to eliminate bleed):
   With [`xdist_worker_id`](configuration.md#worker-identity) enabled, PyRN assigns
   `PYTEST_XDIST_WORKER=gw<slot>` after removing the inherited xdist environment.
   The sandbox strips `PYTEST_CURRENT_TEST`, `PYTEST_XDIST_WORKER`, `PYTEST_XDIST_WORKER_COUNT`, `PYTEST_XDIST_TESTRUNUID`, `PYTHONDONTWRITEBYTECODE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_SOURCE`, `COV_CORE_CONFIG`, `COV_CORE_DATAFILE`, `FORCE_COLOR`, `CLICOLOR_FORCE`. `PYTEST_ADDOPTS` is sanitized via `sanitize_pytest_addopts` (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags) and applied once during pytest config boot before restoring `os.environ["PYTEST_ADDOPTS"]` for tests.
-- **Injected sterile Python variables**:
-  `PYTHONPYCACHEPREFIX=<OS temp>/pc-<uid>/<12hex>` on POSIX (`<OS temp>/pc/<12hex>` on Windows; per-repository persistent external bytecode cache `pyrn.pycache.v2` keyed by OS, arch, canonical interpreter, and canonical repository root—preventing sibling-repo cache bloat while keeping `__pycache__` out of the repository. It stays active during Python startup (`sitecustomize.py` and `.pth` hooks) and then delegates post-startup stdlib and `site-packages` imports to prebuilt `.pyc` files via a selective `sys.meta_path` bootstrap, while a BLAKE3 + racy-mtime manifest covering symlinked `.py` files and retargeted directory symlinks plus two-tier PEP 552 16-byte header pruning—`2 s` for external stdlib/`site-packages`, `30 s` for in-repo virtualenvs and local `PYTHONPATH` trees—guarantees zero stale bytecode), `PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, `PYTHONUTF8=1`, `PYRN_WORKER_ID=w<slot>-<lane>`.
+- **Python startup settings**. Workers inherit `PYTHONUTF8` from the caller.
+  When it is unset, the interpreter chooses its default UTF-8 mode.
+  PyRN sets `PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1` and
+  `PYRN_WORKER_ID=w<slot>-<lane>`.
+- **Bytecode cache**. PyRN sets `PYTHONPYCACHEPREFIX` to
+  `<OS temp>/pc-<uid>/<12hex>` on POSIX and `<OS temp>/pc/<12hex>` on Windows.
+  This persistent external cache (`pyrn.pycache.v2`) is keyed by OS,
+  architecture, canonical interpreter and canonical repository root. It
+  keeps `__pycache__` outside the repository, including during startup hooks
+  such as `sitecustomize.py` and `.pth` files. After startup a selective
+  `sys.meta_path` hook uses prebuilt `.pyc` files for standard library and
+  `site-packages` imports. PyRN checks file contents and modification times
+  with a BLAKE3 manifest covering symlinked Python files and retargeted
+  directory symlinks. It also checks 16-byte PEP 552 headers with a two-second
+  window for external packages and the standard library, and a 30-second
+  window for virtual environments in the repository and local `PYTHONPATH` trees.
 
 ## Warm daemon lifecycle and invalidation
 
@@ -371,29 +409,19 @@ Each worker owns a `WorkerSandbox` with RAII cleanup on worker drop:
         [0.6.0 release notes](changelog.md#060-2026-12-12)
         · [Concurrent dependency edit](https://github.com/dariuszpanas/pyrn/issues/315)
 
-- **Broadcast `Invalidate` for test-only edits and per-run abort-state reset**: If `core_epoch` is unchanged, `diff_changed_test_files` compares BLAKE3 content hashes across all test files (including explicitly targeted gitignored test files)—catching additions, deletions, and same-second, same-size edits. When any test file changed, the daemon unlinks persistent `.pyc` / pytest-rewritten `.pyc` files (and symlink aliases) and broadcasts `WorkerCommand::Invalidate { changed_paths }` to **every** worker in parallel (10-second timeout per worker; unresponsive workers are hard-killed and respawned). Workers evict matching modules and transitive repository importers from `sys.modules`, clear parent package attributes, call `importlib.invalidate_caches()`, prune stale tracer captures, and clear `session._collection_cache` and `module_safe_cache`. After each warm run, surviving workers also receive a non-destructive empty-path `Invalidate` reset so per-run pytest abort state (`session_exited`, `session.testsfailed`, `_shouldstop`, `_shouldfail`) never leaks into subsequent unchanged invocations.
+- **Broadcast `Invalidate` for test-only edits and per-run abort-state reset**: If `core_epoch` is unchanged, `diff_changed_test_files` compares BLAKE3 content hashes across all test files (including explicitly targeted gitignored test files)—catching additions, deletions, and same-second, same-size edits. When any test file changed, the daemon unlinks persistent `.pyc` / pytest-rewritten `.pyc` files (and symlink aliases) and broadcasts `WorkerCommand::Invalidate { changed_paths }` to **every** worker in parallel (10-second timeout per worker; unresponsive workers are hard-killed and respawned). Workers evict matching modules and transitive repository importers from `sys.modules`, clear parent package attributes, call `importlib.invalidate_caches()`, prune stale tracer captures, and clear pytest's `session._collection_cache`. After each warm run, surviving workers also receive a non-destructive empty-path `Invalidate` reset so per-run pytest abort state (`session_exited`, `session.testsfailed`, `_shouldstop`, `_shouldfail`) never leaks into subsequent unchanged invocations.
 
-## Hybrid direct fast-path and `pure_autouse_guards`
+## Pytest execution and optional worker features
 
-When active (disable explicitly with `--no-fast-path`, and automatically bypassed under `--capture=no` / `-s`), `_check_fast_path` executes provably pure zero-fixture pytest functions directly, bypassing per-item pytest hook and fixture resolution overhead while preserving full parity (setting `PYTEST_CURRENT_TEST` during setup/call, passing `item`/`nextitem` rather than `keepalive_sentinel` so enclosing module/class fixtures stay intact, surfacing unit-end teardown errors cleanly, emitting `PytestReturnNotNoneWarning` on non-`None` returns, honoring `pytest.exit()` and `addopts --maxfail`, and wrapping execution in pytest warning-filter and `_reprcompare` assertion-diff contexts).
+Every executed item goes through pytest's runtest protocol, including its
+setup, call, teardown and reporting hooks. Existing scripts can still pass
+`--no-fast-path`. The corresponding receipt count is always zero.
 
-!!! note "Opting in on pytest 8+ (`threadexception` and `unraisableexception`)"
-    Pytest 8.x and 9.x enable built-in `_pytest.threadexception` and `_pytest.unraisableexception` plugins by default. Because preserving their per-test warning filters and background failure attribution requires the full pytest runtest hook chain, standard pytest 8+ runs report `fast_path_tests = 0` unless both plugins are explicitly disabled via `-- -p no:threadexception -p no:unraisableexception` (which also disables pytest's background thread and unraisable exception checks).
-
-An item qualifies **only** if every conservative check passes:
-
-1. `type(item).__name__ == "Function"`, not a `unittest.TestCase` subclass, and no custom `pytest_runtest_*`, `pytest_pyfunc_call`, or `pytest_exception_interact` hooks are active for the item. Pytest's built-in `threadexception` and `unraisableexception` plugins also require the full protocol so background failures retain their warning policy and test attribution. These plugins are enabled by default, so normal pytest environments use full execution even when the fast-path option is enabled. Direct execution remains available when the project explicitly disables both plugins; doing so removes their background-exception checks just as it does in ordinary pytest.
-2. No xUnit hooks on the class (`setup_method`, `teardown_method`, `setup_class`, `teardown_class`, `setup`, `teardown`) or module (`setup_module`, `teardown_module`, `setup_function`, `teardown_function`); class methods must be plain functions, `@staticmethod`, or `@classmethod`.
-3. Module source contains none of `django.core.mail`, `override_settings`, `modify_settings`, `django.contrib.sites`, `set_urlconf`, or `django.template`.
-4. No markers other than `parametrize`; function is not a coroutine (`async def`).
-5. Every test parameter in `fixtureinfo.argnames` is supplied directly by `callspec.params`.
-6. **`indirect=True` safety**: `name2fixturedefs` is inspected *before* accepting any name in `callspec.params`. Only pytest's `get_direct_param_fixture_func` wrapper passes; any parameter backed by a real fixture definition (`@pytest.mark.parametrize(..., indirect=True)`) is rejected and routed through full `pytest_runtest_protocol`.
-7. Every active autouse fixture falls into one of three verified buckets (and is **never** a class-defined fixture binding `self`/`cls`):
-   - Built-in `_pytest.*` / `pytest_django.*` no-op guards (module origin is verified at runtime so user-defined fixtures can never collide by name).
-   - Opt-in project fixture names explicitly listed in `.pyrn.toml` `pure_autouse_guards` (only when autouse, never when requested as a parameter).
-   - Zero-argument, non-generator, non-async, function-scoped autouse cleanup functions, which `_run_direct_fast_path` invokes explicitly before calling the test.
-
-Any item that fails any check runs through pytest's full `item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)` hook chain with `_WorkerPlugin.pytest_runtest_logreport` collecting `TestReport` and pytest 9 `SubtestReport` instances—preserving `@pytest.mark.filterwarnings`, warning filter isolation, `_reprcompare` assertion diffs, rerun plugin compatibility (while preserving genuine non-rerun failures across multi-attempt runs), teardown error propagation on `skipped`/`xfailed`/`xpassed` items, and `unittest.TestCase.subTest()` / `subtests` failure reporting.
+Cold workers load the observer when tracing or result caching is requested.
+A daemon captures startup observations for future requests. Django template
+support loads separately. A plain cold run can use one worker for a small
+selection. An explicit `-w N` keeps the requested parallelism subject to
+available work units and fixture grouping.
 
 ## Pytest warnings
 
@@ -424,9 +452,9 @@ messages before sharing a report, since they can include application data.
 Passing `--cov-sysmon`, bare `--cov`, or any `--cov-*` flag enables CPython 3.12+ `COVERAGE_CORE=sysmon` coverage without `pytest-cov`:
 
 - Each cold-run worker starts coverage right after `import pytest` and before `_prepareconfig` (recording import-time project/conftest lines without wasting cycles tracing pytest's own boot), writes to its own isolated `.coverage.<worker_id>.g<restarts>` shard in an ephemeral temp directory outside the repository, checkpoints durably after each unit's fixture teardown (`collector.flush_data() + data.write()`) so hard crashes preserve completed test and module/package teardown coverage, and keeps coverage active through final session fixture teardown, `pytest_sessionfinish`, and `pytest_unconfigure` before persisting inside a shutdown `finally` block (so failing session teardown hooks still persist their measured lines while failing the run).
-- Under `--cov-branch`, when `COVERAGE_CORE` is unset, `pyrn` leaves core selection to `coverage.py` so Python 3.12/3.13 branch coverage runs without `no-sysmon` warnings. Likewise, `COVERAGE_CORE=sysmon` is injected by default **only** when the detected interpreter is Python `>= 3.12`, so Python 3.11 environments fall back cleanly to `coverage.py`'s `ctrace`/`pytrace` core instead of raising `Can't use core 'sysmon'`.
+- Under `--cov-branch`, `pyrn` leaves core selection to `coverage.py` unless you set `COVERAGE_CORE`. Line coverage defaults to `sysmon`.
 - Warm daemons preserve explicit `COVERAGE_CORE` overrides across all Python versions and, on Python `>= 3.12` without `--cov-branch`, export `COVERAGE_CORE=sysmon` at boot and recycle the pool before a `--cov` run for import-time parity. Because standard warm daemon runs intentionally keep session-scoped fixtures alive across runs, per-unit/module teardown is measured during each run while deferred session teardown is excluded (and later daemon shutdown or pool recycling never mutates an already-completed run's coverage artifact); when a custom `pytest_sessionfinish` or `pytest_terminal_summary` hook forces immediate session finalization before returning, warm workers resume coverage across session teardown, `pytest_sessionfinish`, and `pytest_unconfigure` before merging shards.
-- Because the worker's PEP 669 dynamic tracer allocates tool IDs from `(5, 4, 3, 2)` and avoids `COVERAGE_ID (1)`, `--cov-sysmon` and `--trace` / `--cache` compose simultaneously without conflict.
+- The worker uses an available `sys.monitoring` tool ID from `(5, 4, 3, 2)`, leaving ID 1 available for coverage. If all four slots are occupied, affected tests run without result reuse.
 - After execution completes, Rust invokes a single Python subprocess (`merge_and_report_coverage_shards`) that combines shards (with `--append` under `--cov-append` and `--rcfile` under `--cov-config`), generates all requested `--cov-report` outputs, enforces both CLI `--cov-fail-under` and `.coveragerc` / `pyproject.toml` `fail_under` (even when `--cov-report` is omitted), surfaces missing `coverage` or malformed `--cov-config` errors as exit `2`, and removes the temporary shard directory.
 
 ### Terminal coverage

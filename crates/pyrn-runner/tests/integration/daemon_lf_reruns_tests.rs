@@ -171,7 +171,7 @@ async fn warm_daemon_module_sharding_uses_request_environment() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "daemon_lf_reruns_py311_tests::warm_daemon_module_sharding_uses_request_environment",
+                "daemon_lf_reruns_tests::warm_daemon_module_sharding_uses_request_environment",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -254,49 +254,38 @@ async fn warm_daemon_module_sharding_uses_request_environment() {
         .insert(OPT_IN.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
     let removed = execute_via_daemon(&run).await.unwrap();
 
-    let supports_cache_trace = std::process::Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check symbol tracing support")
-        .status
-        .success();
-    let cache_reports = if supports_cache_trace {
-        fs::write(
-            repo.join("tests/test_independent.py"),
-            "def test_independent():\n    assert True\n",
-        )
-        .unwrap();
-        run.targets = vec![module.to_owned(), "tests/test_independent.py".to_owned()];
-        run.env_overrides.insert(OPT_IN.to_owned(), "1".to_owned());
-        let mut opts = UnifiedRunOptions {
-            run,
-            daemon: true,
-            cache: true,
-            ..UnifiedRunOptions::default()
-        };
-        let cold = execute_unified_run(&opts)
-            .await
-            .expect("seed the cache under an unchanged sharding setting");
-        let warm = execute_unified_run(&opts)
-            .await
-            .expect("warm repeat under the same sharding setting");
-        opts.run
-            .env_overrides
-            .insert(OPT_IN.to_owned(), "0".to_owned());
-        let unsharded = execute_unified_run(&opts)
-            .await
-            .expect("run with sharding disabled");
-        opts.run
-            .env_overrides
-            .insert(OPT_IN.to_owned(), "true".to_owned());
-        fs::write(&dependency, "VALUE = 11\n").unwrap();
-        let changed = execute_unified_run(&opts)
-            .await
-            .expect("edit a dependency under the same sharding setting");
-        Some((cold, warm, unsharded, changed))
-    } else {
-        None
+    fs::write(
+        repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+    run.targets = vec![module.to_owned(), "tests/test_independent.py".to_owned()];
+    run.env_overrides.insert(OPT_IN.to_owned(), "1".to_owned());
+    let mut opts = UnifiedRunOptions {
+        run,
+        daemon: true,
+        cache: true,
+        ..UnifiedRunOptions::default()
     };
+    let cold = execute_unified_run(&opts)
+        .await
+        .expect("seed the cache under an unchanged sharding setting");
+    let warm = execute_unified_run(&opts)
+        .await
+        .expect("warm repeat under the same sharding setting");
+    opts.run
+        .env_overrides
+        .insert(OPT_IN.to_owned(), "0".to_owned());
+    let unsharded = execute_unified_run(&opts)
+        .await
+        .expect("run with sharding disabled");
+    opts.run
+        .env_overrides
+        .insert(OPT_IN.to_owned(), "true".to_owned());
+    fs::write(&dependency, "VALUE = 11\n").unwrap();
+    let changed = execute_unified_run(&opts)
+        .await
+        .expect("edit a dependency under the same sharding setting");
     stop_daemon(&repo, &cache, &python, role, handle).await;
 
     for (phase, report, expected_units) in [
@@ -312,26 +301,23 @@ async fn warm_daemon_module_sharding_uses_request_environment() {
             .sum::<usize>();
         assert_eq!(units, expected_units, "{phase}: {:?}", report.worker_stats);
     }
-    if let Some((cold, warm, unsharded, changed)) = cache_reports {
-        assert_eq!(cold.report.passed, 25);
-        assert_eq!(warm.report.tests_cached, 25);
-        assert_eq!(unsharded.report.passed, 25);
-        assert_eq!(unsharded.report.tests_cached, 0);
-        assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
-        assert_eq!(
-            changed.report.tests_cached, 1,
-            "{:?}",
-            changed.report.results
-        );
-        assert!(changed.report.results.iter().any(|row| {
-            row.nodeid == "tests/test_module.py::test_dependent"
-                && row.outcome == TestOutcome::Failed
-        }));
-        assert!(changed.report.results.iter().any(|row| {
-            row.nodeid == "tests/test_independent.py::test_independent"
-                && row.outcome == TestOutcome::Cached
-        }));
-    }
+    assert_eq!(cold.report.passed, 25);
+    assert_eq!(warm.report.tests_cached, 25);
+    assert_eq!(unsharded.report.passed, 25);
+    assert_eq!(unsharded.report.tests_cached, 0);
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+    assert_eq!(
+        changed.report.tests_cached, 1,
+        "{:?}",
+        changed.report.results
+    );
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_module.py::test_dependent" && row.outcome == TestOutcome::Failed
+    }));
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_independent.py::test_independent"
+            && row.outcome == TestOutcome::Cached
+    }));
 }
 
 #[tokio::test]
@@ -341,16 +327,6 @@ async fn warm_daemon_startup_audit_state_change_reruns_reader() {
         let Some(python) = test_python() else {
             return;
         };
-        if !std::process::Command::new(&python)
-            .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-            .output()
-            .expect("check symbol tracing support")
-            .status
-            .success()
-        {
-            return;
-        }
-
         let temp = tempfile::tempdir().unwrap();
         let startup = temp.path().join("startup");
         fs::create_dir(&startup).unwrap();
@@ -376,7 +352,7 @@ sys.addaudithook(listen)
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "daemon_lf_reruns_py311_tests::warm_daemon_startup_audit_state_change_reruns_reader",
+                "daemon_lf_reruns_tests::warm_daemon_startup_audit_state_change_reruns_reader",
                 "--nocapture",
             ])
             .env(FIXTURE_ROOT, temp.path())
@@ -506,16 +482,6 @@ async fn run_daemon_audit_callback_registration(register_while_idle: bool) {
     let Some(python) = test_python() else {
         return;
     };
-    if !std::process::Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check symbol tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
-
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     let cache = temp.path().join("cache");
@@ -1812,7 +1778,7 @@ async fn live_cold_ndjson_reconciles_flaky_crashed_and_timed_out_events() {
     let out = std::process::Command::new(current_exe)
         .args([
             "--exact",
-            "daemon_lf_reruns_py311_tests::live_cold_ndjson_reconciles_flaky_crashed_and_timed_out_events",
+            "daemon_lf_reruns_tests::live_cold_ndjson_reconciles_flaky_crashed_and_timed_out_events",
             "--nocapture",
         ])
         .env("PYRN_INNER_NDJSON_158_REPO", &repo)
@@ -1991,237 +1957,212 @@ async fn boot_listener_isolates_stalled_invalid_and_oversized_pre_auth_probes() 
     probe_task.abort();
 }
 
-#[tokio::test]
-async fn python_311_guards_default_coverage_core_and_fails_closed_without_sys_monitoring() {
-    let Some(python) = test_python() else {
-        return;
-    };
+#[test]
+fn coverage_core_defaults_to_sysmon_for_non_branch_coverage_only() {
     let temp = tempfile::tempdir().unwrap();
-
-    // 1. Verify `WorkerSandbox::apply_env_with_cov_branch` against 3.11 vs 3.12 `pyvenv.cfg`!
-    let sb = WorkerSandbox::create(temp.path(), 0, "w0-hermetic", None).unwrap();
-    let make_fake_venv = |name: &str, ver: &str| -> PathBuf {
-        let vdir = temp.path().join(name);
-        let bin_dir = if cfg!(windows) {
-            vdir.join("Scripts")
+    let sandbox = WorkerSandbox::create(temp.path(), 0, "w0-hermetic", None).unwrap();
+    let core = |explicit: Option<&str>, branch| {
+        let mut cmd = tokio::process::Command::new("python");
+        if let Some(value) = explicit {
+            cmd.env("COVERAGE_CORE", value);
         } else {
-            vdir.join("bin")
-        };
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::write(
-            vdir.join("pyvenv.cfg"),
-            format!("home = /usr/bin\nversion_info = {ver}\n"),
-        )
-        .unwrap();
-        let py_bin = bin_dir.join(if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python"
-        });
-        fs::write(&py_bin, b"stub").unwrap();
-        py_bin
-    };
-
-    let py311 = make_fake_venv("venv311", "3.11.9");
-    let py312 = make_fake_venv("venv312", "3.12.8");
-
-    let get_cov_core = |cmd: &tokio::process::Command| -> Option<String> {
+            cmd.env_remove("COVERAGE_CORE");
+        }
+        sandbox.apply_env_with_cov_branch(&mut cmd, true, branch);
         cmd.as_std()
             .get_envs()
             .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("COVERAGE_CORE"))
             .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
     };
+    assert_eq!(core(None, false).as_deref(), Some("sysmon"));
+    assert_eq!(core(None, true), None);
+    assert_eq!(core(Some("ctrace"), false).as_deref(), Some("ctrace"));
+    assert_eq!(core(Some("pytrace"), true).as_deref(), Some("pytrace"));
+}
 
-    let mut cmd311 = tokio::process::Command::new(&py311);
-    cmd311.current_dir(temp.path());
-    cmd311.env_remove("COVERAGE_CORE");
-    sb.apply_env_with_cov_branch(&mut cmd311, true, false);
-    assert_eq!(
-        get_cov_core(&cmd311),
-        None,
-        "Python 3.11 must NOT receive default COVERAGE_CORE=sysmon"
-    );
-
-    let mut cmd311_explicit = tokio::process::Command::new(&py311);
-    cmd311_explicit.current_dir(temp.path());
-    cmd311_explicit.env("COVERAGE_CORE", "ctrace");
-    sb.apply_env_with_cov_branch(&mut cmd311_explicit, true, false);
-    assert_eq!(
-        get_cov_core(&cmd311_explicit).as_deref(),
-        Some("ctrace"),
-        "explicit COVERAGE_CORE override must be preserved"
-    );
-
-    let mut cmd312 = tokio::process::Command::new(&py312);
-    cmd312.current_dir(temp.path());
-    cmd312.env_remove("COVERAGE_CORE");
-    sb.apply_env_with_cov_branch(&mut cmd312, true, false);
-    assert_eq!(
-        get_cov_core(&cmd312).as_deref(),
-        Some("sysmon"),
-        "Python 3.12 must receive COVERAGE_CORE=sysmon when cov_branch is false"
-    );
-
-    let mut cmd312_branch = tokio::process::Command::new(&py312);
-    cmd312_branch.current_dir(temp.path());
-    cmd312_branch.env_remove("COVERAGE_CORE");
-    sb.apply_env_with_cov_branch(&mut cmd312_branch, true, true);
-    assert_eq!(
-        get_cov_core(&cmd312_branch),
-        None,
-        "cov_branch=true must leave COVERAGE_CORE unset"
-    );
-
-    // 2. End-to-end worker fail-closed guard when `sys.monitoring` is unavailable at runtime
-    //    (simulated via `sitecustomize.py` deleting `sys.monitoring` via `PYTHONPATH`)!
-    let repo = temp.path().join("repo_nosysmon");
-    let cache = temp.path().join("cache_nosysmon");
-    let shim_dir = temp.path().join("shim_site");
-    fs::create_dir_all(repo.join("tests")).unwrap();
-    fs::create_dir_all(&shim_dir).unwrap();
-    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
-    fs::write(
-        shim_dir.join("sitecustomize.py"),
-        "import sys\nif hasattr(sys, 'monitoring'):\n    delattr(sys, 'monitoring')\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("tests/test_nosysmon.py"),
-        "import sys\n\ndef test_runs_without_sys_monitoring():\n    assert not hasattr(sys, 'monitoring')\n",
-    )
-    .unwrap();
-
-    let mut env_overrides = BTreeMap::new();
-    let merged_pypath = match std::env::var("PYTHONPATH") {
-        Ok(existing) if !existing.is_empty() => {
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            format!("{}{sep}{existing}", shim_dir.display())
-        }
-        _ => shim_dir.to_string_lossy().into_owned(),
+#[tokio::test]
+async fn warm_daemon_honors_explicit_coverage_core() {
+    let Some(python) = test_python() else {
+        return;
     };
-    env_overrides.insert("PYTHONPATH".to_owned(), merged_pypath);
+    let temp = tempfile::tempdir().unwrap();
+    if !python_has_coverage(&python) {
+        return;
+    }
+    let cov_core_repo = temp.path().join("repo_daemon_cov_core");
+    let cov_core_cache = temp.path().join("cache_daemon_cov_core");
+    fs::create_dir_all(cov_core_repo.join("tests")).unwrap();
+    fs::write(
+        cov_core_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\n",
+    )
+    .unwrap();
+    fs::write(
+        cov_core_repo.join("tests/test_cov_core.py"),
+        "import os\n\ndef test_explicit_cov_core_forwarded():\n    assert os.environ.get('COVERAGE_CORE') == 'pytrace'\n",
+    )
+    .unwrap();
 
-    let run_opts = UnifiedRunOptions {
+    let (d_handle, _) = start_daemon_with_cfg(DaemonServeConfig {
+        project_root: cov_core_repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cov_core_cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    })
+    .await;
+
+    let cov_env = BTreeMap::from([
+        ("COVERAGE_CORE".to_owned(), "pytrace".to_owned()),
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+        ("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into()),
+        ("PYTEST_ADDOPTS".into(), ENV_REMOVE_SENTINEL.into()),
+    ]);
+    let daemon_cov_out = execute_unified_run_with_env(
+        &UnifiedRunOptions {
+            run: RunConfig {
+                project_root: cov_core_repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                cache_dir: Some(cov_core_cache.clone()),
+                cov_sysmon: true,
+                test_timeout_secs: 20,
+                env_overrides: cov_env.clone(),
+                ..RunConfig::default()
+            },
+            daemon: true,
+            cache: false,
+            ..UnifiedRunOptions::default()
+        },
+        Some(&cov_env),
+    )
+    .await
+    .unwrap();
+    assert_eq!(daemon_cov_out.report.exit_code, 0, "{daemon_cov_out:?}");
+    assert_eq!(daemon_cov_out.report.passed, 1);
+    stop_daemon(
+        &cov_core_repo,
+        &cov_core_cache,
+        &python,
+        SlotRole::Verify,
+        d_handle,
+    )
+    .await;
+}
+
+fn monitoring_run(temp: &Path, python: String, slots: &[u8], test: &str) -> UnifiedRunOptions {
+    // Reserve tool IDs before PyRN installs its tracer, as another instrumentor would.
+    let shim = temp.join("shim_site");
+    fs::create_dir_all(&shim).unwrap();
+    fs::write(
+        shim.join("sitecustomize.py"),
+        format!(
+            "import sys\nfor slot in {slots:?}:\n    sys.monitoring.use_tool_id(slot, 'app')\n"
+        ),
+    )
+    .unwrap();
+    let repo = temp.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\npythonpath = .\n").unwrap();
+    fs::write(repo.join("test_monitoring.py"), test).unwrap();
+    UnifiedRunOptions {
         run: RunConfig {
-            project_root: repo.clone(),
-            python_exe: python.clone(),
+            project_root: repo,
+            python_exe: python,
             workers: Some(1),
             role: SlotRole::Verify,
             tier: ConfidenceTier::StrictImpacted,
-            cache_dir: Some(cache.clone()),
-            test_timeout_secs: 20,
-            env_overrides: env_overrides.clone(),
+            cache_dir: Some(temp.join("cache")),
+            trace_granularity: "symbol".into(),
+            env_overrides: BTreeMap::from([
+                ("PYTHONPATH".into(), shim.to_string_lossy().into_owned()),
+                ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+                ("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into()),
+                ("PYTEST_ADDOPTS".into(), ENV_REMOVE_SENTINEL.into()),
+            ]),
             ..RunConfig::default()
         },
-        daemon: false,
         cache: true,
         ..UnifiedRunOptions::default()
-    };
+    }
+}
 
-    let out1 = execute_unified_run_with_env(&run_opts, Some(&env_overrides))
-        .await
-        .unwrap();
-    assert_eq!(out1.report.exit_code, 0, "{out1:?}");
-    assert_eq!(out1.report.passed, 1);
-    assert_eq!(
-        out1.cache_seeded, 0,
-        "CAS seeding must fail closed when sys.monitoring is unavailable: {out1:?}"
+#[tokio::test]
+async fn monitoring_slots_preserve_existing_tool_and_invalidate_changed_inputs() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let opts = monitoring_run(
+        temp.path(),
+        python,
+        &[5],
+        r#"import sys
+from helper import answer
+
+def test_monitored():
+    assert sys.monitoring.get_tool(5) == "app"
+    assert answer() == 42
+"#,
     );
-    let base_has_sysmon = std::process::Command::new(&python)
-        .args([
-            "-I",
-            "-c",
-            "import sys; raise SystemExit(0 if hasattr(sys, 'monitoring') else 1)",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if base_has_sysmon {
+    let helper = opts.run.project_root.join("helper.py");
+    fs::write(&helper, "def answer():\n    return 42\n").unwrap();
+    let cold = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(cold.report.passed, 1, "{:?}", cold.report.results);
+    assert!(!cold.cas_reads_bypassed, "{cold:?}");
+    let trace = &cold.report.traces[0];
+    assert!(
+        trace.executed_py_files.iter().any(|p| p == "helper.py"),
+        "{trace:?}"
+    );
+    assert!(
+        trace
+            .executed_symbols
+            .iter()
+            .any(|s| s == "helper.py::answer"),
+        "{trace:?}"
+    );
+    assert_eq!(cold.cache_seeded, 1, "{trace:?}");
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(warm.report.tests_cached, 1, "{warm:?}");
+    fs::write(&helper, "def answer():\n    return 999\n").unwrap();
+    let changed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.tests_cached, 0);
+}
+
+#[tokio::test]
+async fn monitoring_slots_exhausted_leave_other_tools_intact_and_disable_cache() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let opts = monitoring_run(
+        temp.path(),
+        python,
+        &[5, 4, 3, 2],
+        r#"import sys
+
+def test_tools():
+    assert all(sys.monitoring.get_tool(slot) == "app" for slot in (5, 4, 3, 2))
+"#,
+    );
+    for _ in 0..2 {
+        let run = execute_unified_run(&opts).await.unwrap();
+        assert_eq!(run.report.passed, 1, "{:?}", run.report.results);
+        assert_eq!((run.cache_seeded, run.report.tests_cached), (0, 0));
+        let trace = &run.report.traces[0];
         assert!(
-            out1.report.traces.iter().any(|tr| tr
+            trace
                 .taint_reasons
                 .iter()
-                .any(|r| r == "dynamic:sys_monitoring_unavailable")),
-            "expected `dynamic:sys_monitoring_unavailable` taint in worker trace: {:?}",
-            out1.report.traces
+                .any(|r| r == "dynamic:sys_monitoring_unavailable"),
+            "{trace:?}"
         );
-    } else {
-        assert!(
-            out1.cas_reads_bypassed && out1.report.traces.is_empty(),
-            "Python < 3.12 host preflight must bypass CAS reads/tracing fail-closed: {out1:?}"
-        );
-    }
-
-    let out2 = execute_unified_run_with_env(&run_opts, Some(&env_overrides))
-        .await
-        .unwrap();
-    assert_eq!(out2.report.exit_code, 0);
-    assert_eq!(
-        out2.report.tests_cached, 0,
-        "Run 2 without sys.monitoring must have 0 CAS hits: {out2:?}"
-    );
-
-    // 3. Warm daemon preserves explicit per-run `COVERAGE_CORE=pytrace` override even when
-    //    `sys.monitoring` is absent (`PRRT_kwDOV9gUg87AR0WB`)!
-    if python_has_coverage(&python) {
-        let cov_core_repo = temp.path().join("repo_daemon_cov_core");
-        let cov_core_cache = temp.path().join("cache_daemon_cov_core");
-        fs::create_dir_all(cov_core_repo.join("tests")).unwrap();
-        fs::write(
-            cov_core_repo.join("pytest.ini"),
-            "[pytest]\ntestpaths = tests\n",
-        )
-        .unwrap();
-        fs::write(
-            cov_core_repo.join("tests/test_cov_core.py"),
-            "import os\n\ndef test_explicit_cov_core_forwarded():\n    assert os.environ.get('COVERAGE_CORE') == 'pytrace'\n",
-        )
-        .unwrap();
-
-        let (d_handle, _) = start_daemon_with_cfg(DaemonServeConfig {
-            project_root: cov_core_repo.clone(),
-            python_exe: python.clone(),
-            config_file: None,
-            markers: None,
-            workers: Some(1),
-            role: SlotRole::Verify,
-            cache_dir: Some(cov_core_cache.clone()),
-            sqlite_template: false,
-            extra_pytest_args: Vec::new(),
-        })
-        .await;
-
-        let mut cov_env = env_overrides.clone();
-        cov_env.insert("COVERAGE_CORE".to_owned(), "pytrace".to_owned());
-        let daemon_cov_out = execute_unified_run_with_env(
-            &UnifiedRunOptions {
-                run: RunConfig {
-                    project_root: cov_core_repo.clone(),
-                    python_exe: python.clone(),
-                    workers: Some(1),
-                    role: SlotRole::Verify,
-                    cache_dir: Some(cov_core_cache.clone()),
-                    cov_sysmon: true,
-                    test_timeout_secs: 20,
-                    env_overrides: cov_env.clone(),
-                    ..RunConfig::default()
-                },
-                daemon: true,
-                cache: false,
-                ..UnifiedRunOptions::default()
-            },
-            Some(&cov_env),
-        )
-        .await
-        .unwrap();
-        assert_eq!(daemon_cov_out.report.exit_code, 0, "{daemon_cov_out:?}");
-        assert_eq!(daemon_cov_out.report.passed, 1);
-        stop_daemon(
-            &cov_core_repo,
-            &cov_core_cache,
-            &python,
-            SlotRole::Verify,
-            d_handle,
-        )
-        .await;
     }
 }

@@ -10,6 +10,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- Run the same downstream CLI with pytest and plain `pyrn run` to compare
+  collection, failures after edits, coverage gates and JUnit results (#518).
+- Mark a test with `@pytest.mark.no_cache` to run it on every selected
+  invocation, including when the rest of the suite uses `--cache` (#515).
 - Show the worker budget, file count and scheduling limits in `--collect-only`
   when PyRN selects one worker from a larger budget. Include the conftest
   path, line and reason for package grouping when known (#497, #501).
@@ -18,8 +22,55 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Compare downstream Django, FastAPI and Click projects with pytest using
   `scripts/check_consumers.py` (#507).
 
+### Changed
+
+- Require Python 3.12+ and pytest 8.4+ in the test environment. Run
+  `pyrn doctor` to check your interpreter. Older installations get an
+  upgrade message before test collection. The worker uses Python's
+  monitoring API and no longer installs a profiling fallback (#518).
+- Empty collection now exits 5 by default. Use `--allow-empty` when an empty
+  suite is intentional. A verified zero-impact selection still exits 0 (#510).
+- Read configured coverage and JUnit options before running workers. Accept
+  both `--cov src` and `--cov=src` and report unsupported combinations (#510).
+- Allow an implicit `run`, forward pytest verbosity, show all timings with
+  `--durations=0` and report omitted failures (#517).
+- Resolve the project from a nested directory and prefer the active Python
+  environment. Include tests ignored by Git in directory discovery (#511).
+- Run every executed item through pytest. Load tracing and Django helpers
+  on demand. Result reuse uses static dependencies and runtime observations
+  instead of interpreter-specific instruction fingerprints (#515).
+
 ### Fixed
 
+- Keep unchanged daemon workers warm with common conftest constants, loggers,
+  clients and engines. Recheck their state before reuse (#514).
+- Reduce call tracing overhead in hot loops and reuse hashes for large
+  environment files on eligible Windows NTFS volumes (#514, #515).
+- Respect inherited Python encoding and Django live server settings. Honor
+  package parametrization through aliases and let pytest run fixtures that
+  plugins register after scheduling (#512).
+- Include positional test targets from project and environment `addopts`
+  when resolving the scope of a run (#510).
+- Invalidate impacted tests and cached results when indirect filesystem
+  checks or memoized inputs change (#513, #515).
+- Replace a daemon worker before the next request if conftest data changed
+  in place or cannot be checked safely (#516).
+- Follow pytest recursion rules in output directories. Resolve configured
+  ignore rules, coverage thresholds and reports from a nested invocation
+  directory (#510, #511).
+- Recheck metadata read by dependencies at import time. Recycle warm
+  workers after a temporary environment change affects imports or a
+  retained conftest object changes (#513, #515, #516).
+- Preserve Django database setup, session working directories and package
+  fixture lifetimes across work units. Support pytest cache access, stepwise
+  runs and xdist identity fixtures (#512).
+- Reuse independent results in test packages that construct plain objects
+  in conftest, even when a sibling test cannot be cached (#514).
+- Recheck tests that read environment variables, ignored inputs or files
+  through installed helpers when selecting affected tests (#513).
+- Isolate daemon environment changes between requests, replace workers with
+  damaged output streams and bound response waits. Reject incompatible cache
+  schemas and report non-UTF-8 project configuration (#516).
 - Check uncertain conftest imports, classes and startup calls against the
   running pytest worker so independent files can run in parallel. Preserve
   shared package lifetimes and check for unexpected fixtures before setup

@@ -2,6 +2,14 @@
 
 `pyrn` auto-detects existing pytest configuration files following pytest's documented precedence (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, and `setup.cfg` `[tool:pytest]`), reads `pyproject.toml` (`[tool.hatch.build.targets.wheel]`, `[tool.setuptools]`, `[tool.poetry]`, and `[tool.pyrn]`), and supports optional repository overrides in `.pyrn.toml` or `pyrn.toml`. Configuration loading operates purely over repository bytes (`PyrnConfig::from_tree`), so local CLI runs and embedded zero-checkout planners evaluate identical rules.
 
+## Project root and Python interpreter
+
+When you omit `--repo`, `pyrn run` searches upward for pytest or PyRN configuration, stopping at the Git or Mercurial checkout boundary. A nearby `pyproject.toml` without pytest options or a `setup.py` can supply the root if no configuration matches. With `-c` / `--config-file`, an ancestor configuration directory becomes the root. Use `--repo .` to keep the current directory as the root.
+
+Running from `tests/unit/` loads the project's configuration and ancestor `conftest.py` files while selecting only that subtree by default. Relative targets such as `test_cart.py::test_total` and file reads such as `Path("data.txt")` start in `tests/unit/`. Changing the invocation directory also changes the cache context. Run from the project root to use its configured `testpaths`.
+
+Choose an interpreter with `--python` or `PYRN_PYTHON`. Otherwise PyRN checks `VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT`, and `CONDA_PREFIX` in that order, followed by `.venv/`, `venv/`, and `env/` under the project root. It skips environments where it cannot find pytest, including empty pre-commit environments. It then searches `PATH`, ignoring Windows Store aliases.
+
 ## Precedence order
 
 Settings merge from lowest to highest precedence:
@@ -23,7 +31,7 @@ Settings merge from lowest to highest precedence:
 
 !!! note "Custom pytest TOML files"
     For a custom file such as `-c tests.toml`, use `[tool.pytest]` with pytest 9.0 or 9.1,
-    or `[tool.pytest.ini_options]` if you also need pytest 8 compatibility. Pytest 9.2
+    or `[tool.pytest.ini_options]` if you also need pytest 8.4 compatibility. Pytest 9.2
     added support for `[pytest]` in custom TOML files passed with `-c`.
     [pytest 9.2 changelog](https://docs.pytest.org/en/stable/changelog.html#pytest-9-2-0)
 
@@ -45,7 +53,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `python_functions` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
 | `norecursedirs` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (matching `pytest`'s built-in defaults; explicit overrides including `norecursedirs = []`, INI `norecursedirs =`, or `-o norecursedirs=` replace or clear defaults). |
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
-| `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
+| `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Names of `conftest.py` autouse fixtures you have verified as pure database guards. Under `smart_fixture_scoped`, TIA treats their local imports as database-conditional. Pytest still runs the fixtures. |
 | `xdist_worker_id` | `[runner]` | `bool` | `false` | Set `PYTEST_XDIST_WORKER=gw<slot>` before worker startup. See [per-worker resources](ci-adoption.md#per-worker-resources). |
 | `follow_python_children` | `[runner]` | `bool` | `false` | Verify input files for supported [isolated Python children](tia.md#isolated-python-children) launched through the wheel's `pyrn.child` API. [New in 0.7.0](changelog.md#070-2026-12-14). |
 | `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
@@ -146,6 +154,11 @@ recycles its workers when this setting changes. Under `--base`, the base configu
 controls the setting. Test a new configuration with a full run before enabling it in CI.
 The setting has no effect on actual package fixture lifetimes or xdist group markers.
 
+When pytest-xdist is installed and enabled, the `worker_id` fixture returns
+`gw<slot>` with `xdist_worker_id = true` and `master` by default. The
+`testrun_uid` fixture has the same value across workers in one request.
+The next request receives a new identifier, including in daemon mode.
+
 ### External imports in package conftests
 
 An unresolved import in a package's `conftest.py` can be a package-scoped autouse fixture.
@@ -225,19 +238,22 @@ worker_mem_mb = 300
 
 | Variable | Read by | Default / Fallback | Effect |
 | --- | --- | --- | --- |
-| `PYRN_PYTHON` | `run`, `daemon *`, `cache *`, `doctor` | Auto-detect `.venv` / `venv` / `VIRTUAL_ENV` / `python(3)` | Default value for `--python`. Overridden by explicit `--python`. |
+| `PYRN_PYTHON` | `run`, `daemon *`, `doctor` | [Interpreter discovery](#project-root-and-python-interpreter) | Default value for `--python`. Cache maintenance commands share one database across interpreter versions and do not require Python. |
 | `PYRN_CACHE_DIR` | `run`, `daemon *`, `cache *`, `doctor` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Default value for `--cache-dir` storing CAS SQLite DB, `daemon.json`, `timings.json`, and SQLite templates. |
-| `PYRN_ENV_FP_CACHE_DIR` | `pyrn-runner` (`env_fp.rs`) | `<default cache dir>/env-fp-v1` | Directory storing the Unix-only persistent `env_fp` binary stat cache (`PYRNFP02`) and cached isolated interpreter layout probe results (used for WindowsApps / missing-stdlib virtualenvs). |
+| `PYRN_DAEMON_RUN_TIMEOUT_SECS` | `run --daemon` | `21600` (6 hours) | Positive integer deadline in seconds for the client to receive the full run report. This limit covers the whole request, including time in the queue. A client timeout does not cancel a running test. |
+| `PYRN_ENV_FP_CACHE_DIR` | `pyrn-runner` (`env_fp.rs`) | `<default cache dir>/env-fp-v1` | Directory storing persistent environment file hashes (`PYRNFP02`) on Unix and eligible local NTFS volumes, plus cached interpreter layout probes. |
 | `PYRN_MAX_WORKERS` | `pyrn-runner` (`resources.rs`) | unset | Positive integer cap applied during `-w auto` resolution (`limiting_factor = "env_PYRN_MAX_WORKERS"`). Ignored when explicit `-w N` is passed on the CLI. |
 | `PYRN_ALLOW_SMT` | `pyrn-runner` (`resources.rs`) | unset (`false`) | Set to `1`, `true`, `yes`, or `on` to opt into I/O-heavy SMT headroom under `-w auto` (`limiting_factor = "logical_cpus_io"`, up to `min(logical_cpus, 2 * physical_cpus)` within all cgroup/memory/env/config caps). |
 | `PYRN_SHARD_MODULE_FIXTURES` | `pyrn-runner` (`scheduler.rs`) | unset (`false`) | Set to `1`, `true`, `yes`, or `on` to allow sharding when discovery keeps a file together because of module fixtures or unverified fixture scope. The daemon uses the setting from each client run. Module fixture setup and teardown can run once per shard. Review fixture, parametrization, and event loop scopes across the suite before opting in. Detected stateful classes, imperative module hooks, package-scoped fixtures, and computed parametrization scopes retain their sharding restrictions. |
 | `PYRN_WORKER_MEM_MB` | `pyrn-runner` (`resources.rs`) | config `worker_mem_mb`, else `300` | Positive integer MiB per worker for container memory OOM budgeting. Overrides `worker_mem_mb` in `.pyrn.toml` / `pyproject.toml`. |
 | `PYRN_METRICS_PREFIX` | `run`, `plan` | `PYRN_METRIC` | Default value for `--metrics-prefix`. Empty or whitespace-only values fall back to `PYRN_METRIC`. |
 | `DJANGO_SETTINGS_MODULE` | `run`, `plan` | `"default"` in `GraphConfig` | Included in `env_fingerprint` (`pyrn.env-fp.v1`) and allowlisted via `DJANGO_` prefix in `pyrn.test-key.v3` cache keys. |
-| `VIRTUAL_ENV` | `pyrn-cli` interpreter resolution | unset | Checked after project `.venv`/`venv` when `--python` / `PYRN_PYTHON` is omitted. |
+| `VIRTUAL_ENV` | Interpreter discovery | unset | First environment checked, including virtual environments activated by `uv run`. |
+| `UV_PROJECT_ENVIRONMENT` | Interpreter discovery | unset | Custom uv environment directory, resolved relative to the project root when given as a relative path. |
+| `CONDA_PREFIX` | Interpreter discovery | unset | Active Conda environment, including a root-level `python.exe` on Windows. |
 | `PYTEST_ADDOPTS` | `pyrn-runner` discovery, CAS & workers | unset | Sanitized and forwarded once (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags); hashed into `pyrn.runtime-env.v2` (`cas_env_fp` and `collection_env_fp`), suppressed during worker pytest config boot so options never double-apply, restored for tests, and overridden by explicit CLI flags. |
 | `COVERAGE_FILE` | `pyrn run` (only when coverage is enabled via CLI flags) | `<cache>/.../coverage/.coverage` | Default destination for `--cov-out` when coverage is enabled via CLI flags and `--cov-out` is omitted. Ignored when no coverage flag is active. |
-| `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` on Python 3.12+ (line mode) or `coverage.py` default (Python 3.11 / branch mode) | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
+| `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` for lines or `coverage.py` default for branches | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
 
 ### Pre-push hook and terminal/CI variables
 
@@ -290,6 +306,10 @@ When `--cache` is enabled, `pyrn-runner` folds the following Python, pytest, and
 | `PYRN_BENCH_TIMINGS_CSV` | `crates/pyrn-core/tests/integration/core_tests.rs` | unset | Optional per-file durations CSV for duration-weighted TIA benchmark tests. |
 
 ### Worker-injected and sanitized variables
+
+Workers inherit `PYTHONUTF8`, including when it is unset. An explicit
+`DJANGO_LIVE_TEST_SERVER_ADDRESS` overrides the generated loopback range.
+PyRN includes this setting in the runtime fingerprint.
 
 Each worker process spawned by `pyrn-runner` receives a sterile sandbox environment with `PYTEST_XDIST_*`, `PYTEST_CURRENT_TEST`, `PYTHONDONTWRITEBYTECODE`, `FORCE_COLOR`, `CLICOLOR_FORCE`, and ambient `COVERAGE_*` stripped, `PYTEST_ADDOPTS` sanitized to remove conflicting `xdist`/`pytest-cov` flags, and receives a per-repository persistent external `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, isolated `TMPDIR`/`TEMP`/`TMP`, and (under `--cov-sysmon`) `COVERAGE_CORE` + per-worker `COVERAGE_FILE`. See [Execution engine](execution-engine.md#per-worker-sandboxing-and-environment-sanitization) for the complete list.
 

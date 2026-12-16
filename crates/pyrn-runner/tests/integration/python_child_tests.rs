@@ -15,10 +15,7 @@ use std::process::Command;
 fn python() -> Option<String> {
     let executable = std::env::var("PYRN_TEST_PYTHON").unwrap_or_else(|_| "python".to_owned());
     Command::new(&executable)
-        .args([
-            "-c",
-            "import pytest, sys; sys.exit(sys.version_info < (3, 12))",
-        ])
+        .args(["-c", "import pytest"])
         .status()
         .is_ok_and(|s| s.success())
         .then_some(executable)
@@ -274,7 +271,7 @@ async fn python_child_script_receipt_requires_the_entire_observation() {
     fs::write(root.join("tools/lookup.py"), "print('other')\n").unwrap();
     assert!(!fresh(&opts));
     let changed = run().await.unwrap();
-    assert_eq!(changed.report.tests_cached, 1);
+    assert_eq!(changed.report.tests_cached, 1, "{changed:?}");
     assert_eq!(changed.report.failed, 1);
 }
 
