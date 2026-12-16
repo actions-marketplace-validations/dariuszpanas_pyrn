@@ -138,6 +138,8 @@ pub enum WorkerCommand {
     Invalidate {
         changed_paths: Vec<String>,
     },
+    /// Advisory, one-way veto for independently executing cold cache misses.
+    StopSeedTrace,
     Ping,
     Shutdown,
 }
@@ -149,17 +151,33 @@ pub(crate) struct CheckedRunUnit<'a> {
     pub command: &'a WorkerCommand,
     /// Shared across all workers and retries of this run, independent of IPC authentication.
     pub testrun_uid: &'a str,
+    /// Cold cache misses only. A plugin veto can end observation even inside a unit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trace_for_seed_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub poll_seed_veto: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub item_checks: &'a BTreeMap<String, String>,
     #[serde(flatten)]
     pub collection: UnitCollection,
 }
 
+/// Local conftest path -> (wrapped import, wrapper class, original member).
+pub(crate) type CollectionWrappers = BTreeMap<String, Vec<(String, String, String)>>;
+
 #[derive(Serialize)]
 pub(crate) struct UnitCollection {
+    /// The worker can collect the targeted directories as a single inventory.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_inventory: bool,
+    /// Per-path upper bounds. Absent for independent units, retries and collect-only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inventory_splits: Vec<usize>,
     /// Only selectors supplied by the user, even when retrying a subset of failures.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub collection_nodeids: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub collection_wrappers: CollectionWrappers,
     /// An empty list requires session fallback for every package fixture.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_package_scope: Option<Vec<String>>,
@@ -202,6 +220,17 @@ fn no_warnings_dropped(value: &usize) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WorkerEvent {
+    /// Each root owns one or more shards. Other group members have zero shards.
+    InventoryReady {
+        unit_id: String,
+        inventory_digest: String,
+        item_count: usize,
+        file_groups: Vec<usize>,
+        file_counts: Vec<usize>,
+    },
+    InventoryNext {
+        unit_id: String,
+    },
     Hello {
         auth_token: String,
         worker_id: String,
@@ -227,6 +256,8 @@ pub enum WorkerEvent {
         #[serde(default)]
         unverified_audit_callback: bool,
     },
+    /// A worker stopped cache-only tracing after a permanent plugin change.
+    DynamicPluginRegistered,
     UnitCollected {
         unit_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,11 +426,25 @@ pub struct BottleneckHint {
     pub suggestion: String,
 }
 
+/// A cross-inventory hook needs a complete session in each process.
+/// Workers can agree on dynamically created groups once collection finishes.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionScope {
+    #[default]
+    Independent,
+    PerWorker,
+    Serial,
+}
+
 /// Lightweight, bounded scheduling metadata captured when building an `AffinityWorkQueue` so
 /// post-run bottleneck analysis can explain why files collapsed into few units or remained
 /// unsharded without leaking local absolute paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleDiagnostics {
+    /// Collection policy required by the active pytest hooks, before worker limits.
+    #[serde(default)]
+    pub collection_hook_scope: CollectionScope,
     /// Worker budget available before capping by `scheduled_units`.
     #[serde(default)]
     pub worker_budget: usize,
@@ -669,6 +714,11 @@ mod tests {
 
     #[test]
     fn item_checks_extend_run_unit_only_when_requested() {
+        // The worker peeks for exactly this frame without draining the command stream.
+        assert_eq!(
+            serde_json::to_string(&WorkerCommand::StopSeedTrace).unwrap(),
+            r#"{"cmd":"stop_seed_trace"}"#
+        );
         let command: WorkerCommand = serde_json::from_value(serde_json::json!({
             "cmd": "run_unit",
             "unit_id": "u",
@@ -683,9 +733,14 @@ mod tests {
             serde_json::to_value(CheckedRunUnit {
                 command: &command,
                 testrun_uid: "run-id",
+                trace_for_seed_only: false,
+                poll_seed_veto: false,
                 item_checks,
                 collection: UnitCollection {
+                    full_inventory: false,
+                    inventory_splits: Vec::new(),
                     collection_nodeids: BTreeMap::new(),
+                    collection_wrappers: BTreeMap::new(),
                     check_package_scope,
                 },
             })

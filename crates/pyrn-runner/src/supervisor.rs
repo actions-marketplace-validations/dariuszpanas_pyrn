@@ -1724,6 +1724,7 @@ pub async fn execute_cold_run_with_exclusions(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ColdCache<'a> {
     pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
+    pub(crate) seed_sources: Option<&'a dyn pyrn_core::TreeSource>,
     pub(crate) trace_for_seed_only: bool,
 }
 
@@ -2321,6 +2322,22 @@ async fn execute_cold_run_inner(
         lanes.push(ResourceLane::Hermetic);
     }
 
+    if cold_cache.trace_for_seed_only
+        && cfg.trace
+        && !cfg.collect_only
+        && !cfg.failed_first
+        && !cfg.last_failed
+        && cfg.maxfail.is_none_or(|limit| limit == 0)
+        && cfg.markers.is_none()
+        && cfg.keyword.is_none()
+        && cfg.explicit_nodeids_by_file.is_none()
+        && resolved_targets.explicit_nodeids_by_file.is_empty()
+        && resolved_targets.whole_files.is_empty()
+        && resolved_targets.whole_dirs.len() <= 1
+        && let Some(tree) = cold_cache.seed_sources
+    {
+        queue.prefer_plugin_registration(tree, herm_w, &spawn_spec.extra_pytest_args);
+    }
     if let (Some(graph), Some(hints)) = (graph, reflection_hints.as_ref())
         && cfg.markers.is_none()
         && cfg.keyword.is_none()
@@ -2604,6 +2621,7 @@ struct PoolExecState {
     testrun_uid: String,
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
     trace_for_seed_only: bool,
+    poll_seed_veto: bool,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
     shared_collected: Arc<Mutex<Vec<String>>>,
@@ -2713,6 +2731,7 @@ impl PoolExecState {
             shared_queue: Arc::new(Mutex::new(queue)),
             item_checks: None,
             trace_for_seed_only: false,
+            poll_seed_veto: false,
             shared_results: Arc::new(Mutex::new(Vec::new())),
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
@@ -2789,6 +2808,7 @@ impl PoolExecState {
         let ndjson = cfg.ndjson;
         let trace = cfg.trace;
         let trace_for_seed_only = self.trace_for_seed_only;
+        let poll_seed_veto = self.poll_seed_veto;
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let reflect_symbol_lines = cfg.reflect_symbol_lines.clone().map(Arc::new);
@@ -2841,6 +2861,7 @@ impl PoolExecState {
                 ndjson,
                 trace,
                 trace_for_seed_only,
+                poll_seed_veto,
                 trace_granularity,
                 trace_symbols,
                 reflect_symbol_lines,
@@ -3422,7 +3443,10 @@ impl PoolExecState {
         worker_stats.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
 
         let mut collect_errors = self.shared_collect_errors.lock().await.clone();
-        let leftover_units = self.shared_queue.lock().await.remaining();
+        let leftover_units = {
+            let queue = self.shared_queue.lock().await;
+            queue.remaining() + queue.inventory.as_ref().map_or(0, |plan| plan.unclaimed())
+        };
         if leftover_units > 0
             && !maxfail_reached(&self.shared_failures, self.effective_maxfail)
             && !self.abort_flag.load(Ordering::Acquire)
@@ -3726,6 +3750,8 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
             .prepare_second_turns(lanes.len(), Arc::clone(&state.boot_notify));
     }
     state.trace_for_seed_only = cold_cache.trace_for_seed_only;
+    state.poll_seed_veto =
+        cold_cache.trace_for_seed_only && expected_count > 1 && !cfg.collect_only;
     state.item_checks = cold_cache
         .item_checks
         .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
@@ -4366,6 +4392,7 @@ async fn run_worker_loop(
     ndjson: bool,
     mut trace: bool,
     trace_for_seed_only: bool,
+    poll_seed_veto: bool,
     trace_granularity: String,
     trace_symbols: bool,
     reflect_symbol_lines: Option<Arc<crate::protocol::ReflectSymbolLinesMap>>,
@@ -4411,9 +4438,10 @@ async fn run_worker_loop(
             if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
                 break PopDecision::Done;
             }
-            // A finish hook must not observe another shard on the same session.
+            // This session already pulled work until its inventory was exhausted.
+            // Another full collection belongs to a different worker.
             // Recovery units are still eligible after a worker replacement.
-            if did_work && q.pending_inventory_shard() {
+            if did_work && q.pending_inventory_session() {
                 break PopDecision::Done;
             }
             if did_work && worker.lane != ResourceLane::SerialExternal && !q.has_serial_external() {
@@ -4590,9 +4618,14 @@ async fn run_worker_loop(
             }
             _ => BTreeMap::new(),
         };
+        let inventory_session = !collection.inventory_splits.is_empty();
+        let mut poll_seed_veto = trace && poll_seed_veto && !inventory_session;
+        let mut dispatch = crate::scheduler::InventorySession::default();
         let wire = CheckedRunUnit {
             testrun_uid: &testrun_uid,
             command: &cmd,
+            trace_for_seed_only,
+            poll_seed_veto,
             item_checks: &checks,
             collection,
         };
@@ -4676,6 +4709,51 @@ async fn run_worker_loop(
             }
             match read_res {
                 Ok(Ok(Some(ev))) => match ev {
+                    request @ (WorkerEvent::InventoryReady { .. }
+                    | WorkerEvent::InventoryNext { .. }) => {
+                        if let WorkerEvent::InventoryReady { item_count, .. } = &request {
+                            // Each replica sees every item. Replace estimates once with equal
+                            // shares of the known total, regardless of who executes each job.
+                            let share = item_count / unit.shard_total
+                                + usize::from(unit.shard_index < item_count % unit.shard_total);
+                            progress.collected(&unit.unit_id, share);
+                        }
+                        let assignment = {
+                            let mut q = queue.lock().await;
+                            q.inventory
+                                .as_mut()
+                                .filter(|_| inventory_session && current_test.is_none())
+                                .and_then(|plan| dispatch.assign(plan, &unit.unit_id, request))
+                        };
+                        let (jobs, last) = if let Some(batch) = assignment {
+                            batch
+                        } else {
+                            let message =
+                                "workers collected different test inventories before partitioning";
+                            let mut errors = collect_errors.lock().await;
+                            if !errors.iter().any(|err| err == message) {
+                                errors.push(message.to_owned());
+                                record_failure_and_notify(
+                                    &failure_count,
+                                    maxfail,
+                                    &maxfail_notify,
+                                    1,
+                                );
+                            }
+                            dispatch.reject()
+                        };
+                        let reply = serde_json::json!({
+                            "cmd": "assign_inventory",
+                            "unit_id": unit.unit_id,
+                            "jobs": jobs,
+                            "final": last,
+                        });
+                        if let Err(err) = worker.send_wire(&reply).await {
+                            fault_kind =
+                                Some(("crashed", format!("inventory dispatch failed: {err}")));
+                            break;
+                        }
+                    }
                     WorkerEvent::Warnings {
                         warnings,
                         dropped,
@@ -4685,8 +4763,16 @@ async fn run_worker_loop(
                             warnings,
                             dropped,
                             suppressed,
-                            unit.shard_total > 1 && unit.paths.len() > 1,
+                            inventory_session,
                         );
+                    }
+                    WorkerEvent::DynamicPluginRegistered => {
+                        // This unit may still have many items to run. Veto cache
+                        // publication before other workers take their next unit.
+                        dynamic_plugin_flag.store(true, Ordering::Release);
+                        worker.tainted_dynamic_plugin = true;
+                        trace_backend_tracker.record(None);
+                        checks.clear();
                     }
                     WorkerEvent::UnitCollected {
                         unit_id,
@@ -4700,22 +4786,11 @@ async fn run_worker_loop(
                         dynamic_plugin_registered,
                         ..
                     } => {
-                        if unit.shard_total > 1
-                            && unit.paths.len() > 1
-                            && !queue.lock().await.inventory_agrees(inventory_digest)
+                        if inventory_session
+                            && (unit_id != unit.unit_id || !dispatch.acknowledge(inventory_digest))
                         {
-                            let message =
-                                "workers collected different test inventories before partitioning";
-                            let mut errors = collect_errors.lock().await;
-                            if !errors.iter().any(|err| err == message) {
-                                errors.push(message.to_owned());
-                                record_failure_and_notify(
-                                    &failure_count,
-                                    maxfail,
-                                    &maxfail_notify,
-                                    1,
-                                );
-                            }
+                            fault_kind = Some(("crashed", "unexpected inventory batch".to_owned()));
+                            break;
                         }
                         if unit_id != unit.unit_id || !collected_nodeids.is_empty() {
                             checks.clear();
@@ -4724,7 +4799,9 @@ async fn run_worker_loop(
                         if !collection_skips.is_empty() {
                             collect_skips.lock().await.extend(collection_skips);
                         }
-                        deselected_counter.fetch_add(deselected, Ordering::Relaxed);
+                        if !inventory_session || unit.retry_attempt == 0 {
+                            deselected_counter.fetch_add(deselected, Ordering::Relaxed);
+                        }
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                             worker.tainted_dynamic_plugin = true;
@@ -4741,11 +4818,13 @@ async fn run_worker_loop(
                         if !zero_test_files.is_empty() {
                             zero_test_files_store.lock().await.extend(zero_test_files);
                         }
-                        progress.collected(&unit.unit_id, nodeids.len());
+                        if !inventory_session {
+                            progress.collected(&unit.unit_id, nodeids.len());
+                        }
                         if collect_only && !nodeids.is_empty() {
                             collected_store.lock().await.extend(nodeids.iter().cloned());
                         }
-                        collected_nodeids = nodeids;
+                        collected_nodeids.extend(nodeids);
                     }
                     WorkerEvent::UnitCollectError {
                         collect_ms,
@@ -4900,6 +4979,11 @@ async fn run_worker_loop(
                         collection_reflection_paths,
                         ..
                     } => {
+                        if dispatch.awaiting_ack() {
+                            fault_kind =
+                                Some(("crashed", "unacknowledged inventory assignment".to_owned()));
+                            break;
+                        }
                         if trace && unit_needs_backend {
                             trace_backend_tracker.record(if unit_id == unit.unit_id {
                                 trace_backend.as_deref()
@@ -5006,6 +5090,19 @@ async fn run_worker_loop(
                     break;
                 }
             }
+            if poll_seed_veto
+                && !unit_finished
+                && !worker.tainted_dynamic_plugin
+                && !collected_nodeids.is_empty()
+                && dynamic_plugin_flag.load(Ordering::Acquire)
+            {
+                // Give a peer already running a long unit the same veto as
+                // the next dispatch. No acknowledgement or per-test wait.
+                poll_seed_veto = false;
+                if worker.send_cmd(&WorkerCommand::StopSeedTrace).await.is_ok() {
+                    trace_backend_tracker.record(None);
+                }
+            }
         }
 
         if trace && unit_needs_backend && !unit_finished {
@@ -5025,8 +5122,11 @@ async fn run_worker_loop(
         if let Some((kind, reason)) = fault_kind {
             worker.hard_kill().await;
 
+            // A lost transfer after claiming work cannot be safely recovered by
+            // re-running the entire replica, which could execute a sibling twice.
             let blamed = current_test.clone();
-            let recover_collection = blamed.is_none()
+            let recover_collection = !dispatch.awaiting_ack()
+                && blamed.is_none()
                 && collected_nodeids.is_empty()
                 && unit.paths.len() > 1
                 && unit.retry_attempt < 8
@@ -5163,7 +5263,29 @@ async fn run_worker_loop(
                 });
             }
 
-            let requeued_count = requeued_nodeids + requeued_paths;
+            // A crashed session cannot request another batch. Keep its slot
+            // available to drain unclaimed jobs even if every peer crashed.
+            let resume_inventory = if inventory_session
+                && blamed.is_some()
+                && !maxfail_reached(&failure_count, maxfail)
+            {
+                let mut q = queue.lock().await;
+                let resume = q
+                    .inventory
+                    .as_mut()
+                    .is_some_and(|plan| dispatch.replace_crashed(plan));
+                if resume {
+                    q.push_front(WorkUnit {
+                        retry_attempt: unit.retry_attempt + 1,
+                        priority: true,
+                        ..unit.clone()
+                    });
+                }
+                resume
+            } else {
+                false
+            };
+            let requeued_count = requeued_nodeids + requeued_paths + usize::from(resume_inventory);
             if requeued_count == 0 {
                 // A failed worker cannot take its reserved unit while it
                 // respawns, even if no part of its own work needs retrying.
@@ -5719,6 +5841,8 @@ async fn run_single_unit_for_flake(
     let wire = CheckedRunUnit {
         testrun_uid,
         command: &cmd,
+        trace_for_seed_only: false,
+        poll_seed_veto: false,
         item_checks: &BTreeMap::new(),
         collection,
     };

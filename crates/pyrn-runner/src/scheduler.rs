@@ -1,9 +1,12 @@
 //! Resource- & Fixture-Affinity LPT Scheduler with dynamic work-stealing,
 //! safe deterministic sub-file sharding for heavy-tail files, and historical timing persistence.
 
+mod inventory;
 use crate::discovery::{DiscoveredFile, FileConftestScope};
 use crate::protocol::{ResourceLane, ScheduleDiagnostics, TestRecord};
 use crate::worker_groups::WorkerGroups;
+use inventory::Inventory;
+pub(crate) use inventory::InventorySession;
 use pyrn_core::graph::{DependencyGraph, EdgeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -585,6 +588,7 @@ pub struct AffinityWorkQueue {
     hermetic: VecDeque<WorkUnit>,
     sqlite_django: VecDeque<WorkUnit>,
     serial_external: VecDeque<WorkUnit>,
+    interleaved_priorities: bool,
     progress_estimates: HashMap<String, usize>,
     reflection_placement: Option<ReflectionPlacement>,
     pub(crate) observed_collection_reflection: BTreeSet<String>,
@@ -596,9 +600,9 @@ pub struct AffinityWorkQueue {
     // Files already admitted by the fixture/lifecycle gates. Explicit subsets
     // and cold shards have no worker-side timing hints.
     sharded_files: HashMap<String, Vec<usize>>,
-    inventory_positions: Vec<usize>,
+    pub(crate) inventory: Option<Inventory>,
     inventory_unit: Option<WorkUnit>,
-    inventory_digest: Option<String>,
+    collection_wrappers: crate::protocol::CollectionWrappers,
     pub(crate) collection_nodeids: BTreeMap<String, Vec<String>>,
     package_fixture_files: HashMap<String, Vec<String>>,
     worker_group_files: HashSet<String>,
@@ -816,7 +820,7 @@ impl AffinityWorkQueue {
         let mut package_grouped_files = 0usize;
         let mut package_root_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut sharded_files = HashMap::new();
-        let mut inventory_positions = Vec::new();
+        let mut inventory = None;
         let mut package_fixture_files = HashMap::new();
         let mut module_fixture_files = HashSet::new();
         let mut serial_files = HashSet::new();
@@ -919,23 +923,54 @@ impl AffinityWorkQueue {
             if let Some(groups) = inventory_groups
                 && lane != ResourceLane::SerialExternal
                 && planning_workers > 1
-                && !(is_auto && files.len() <= 2)
-                && unit.paths.len() > 1
             {
                 debug_assert_eq!(unit.paths.len(), files.len());
-                let (positions, loads) =
-                    inventory_shards(files, groups, history, planning_workers, &unit.paths);
-                inventory_positions = positions;
-                unit.shard_total = loads.len();
-                for (index, load) in loads.into_iter().enumerate() {
-                    unit.unit_id = format!("u{next_id:04}");
-                    unit.shard_index = index;
-                    unit.estimated_ms = load;
-                    units.push(unit.clone());
-                    next_id += 1;
+                let plan =
+                    Inventory::plan(files, groups, &unit.paths, planning_workers, |f, pinned| {
+                        let cost = estimate_file_ms(f, history).max(1.0);
+                        let splits = if shard_heavy
+                            && !pinned
+                            && !any_explicit
+                            && !f.speculative_custom_file
+                        {
+                            compute_file_shard_count(
+                                f,
+                                cost,
+                                history,
+                                planning_workers,
+                                total_est_ms,
+                                file_count,
+                                median_tests,
+                                worker_test_share,
+                                allow_module_fixture_sharding,
+                                true,
+                            )
+                        } else {
+                            1
+                        };
+                        // Schedule known waits early. Never use a timeout
+                        // budget to split fixtures or resize the worker pool.
+                        let priority = if history.file_ms.contains_key(&f.rel_path) {
+                            cost
+                        } else {
+                            let (_, _, wait_ms) =
+                                crate::discovery::recorded_sharding_hints(&f.abs_path);
+                            cost.max(f64::from(wait_ms))
+                        };
+                        (priority, splits)
+                    });
+                if plan.replicas() > 1 && !(is_auto && files.len() <= 2 && plan.replicas() <= 2) {
+                    unit.shard_total = plan.replicas();
+                    unit.estimated_ms /= unit.shard_total as f64;
+                    inventory = Some(plan);
                 }
-            } else {
-                units.push(unit);
+            }
+            // One collection session per worker. Which tests it executes is
+            // decided only after the worker reports its final pytest inventory.
+            for index in 0..unit.shard_total {
+                unit.unit_id = format!("u{next_id:04}");
+                unit.shard_index = index;
+                units.push(unit.clone());
                 next_id += 1;
             }
         }
@@ -978,6 +1013,7 @@ impl AffinityWorkQueue {
                         median_tests,
                         worker_test_share,
                         allow_module_fixture_sharding,
+                        false,
                     )
                     .min(nids.len() / 4)
                     .max(1)
@@ -1066,6 +1102,7 @@ impl AffinityWorkQueue {
                         median_tests,
                         worker_test_share,
                         allow_module_fixture_sharding,
+                        false,
                     )
                 } else {
                     1
@@ -1174,6 +1211,7 @@ impl AffinityWorkQueue {
             },
         );
         let schedule_diagnostics = ScheduleDiagnostics {
+            collection_hook_scope: Default::default(),
             worker_budget: workers.max(1),
             auto_recommended_workers: auto_workers,
             files_scheduled: files.len(),
@@ -1229,6 +1267,7 @@ impl AffinityWorkQueue {
             hermetic: VecDeque::from(hermetic_units),
             sqlite_django: VecDeque::from(sqlite_units),
             serial_external: VecDeque::from(serial_units),
+            interleaved_priorities: false,
             progress_estimates: HashMap::new(),
             reflection_placement: None,
             observed_collection_reflection: BTreeSet::new(),
@@ -1238,9 +1277,9 @@ impl AffinityWorkQueue {
             second_turns: None,
             schedule_diagnostics,
             sharded_files,
-            inventory_positions,
+            inventory,
             inventory_unit: None,
-            inventory_digest: None,
+            collection_wrappers: BTreeMap::new(),
             collection_nodeids: BTreeMap::new(),
             package_fixture_files,
             worker_group_files: worker_groups.keys().cloned().collect(),
@@ -1249,6 +1288,54 @@ impl AffinityWorkQueue {
             allow_module_fixture_sharding,
         };
         (queue, total_hermetic, total_sqlite)
+    }
+
+    /// Give one possible session-wide veto an early opportunity to run. A
+    /// source match is a scheduling hint only. A call in an untaken branch
+    /// or on an unrelated object must never disable tracing or caching.
+    pub(crate) fn prefer_plugin_registration(
+        &mut self,
+        tree: &dyn pyrn_core::TreeSource,
+        workers: usize,
+        worker_args: &[String],
+    ) {
+        if workers < 2
+            || self.hermetic.len() <= workers
+            || self.hermetic.front().is_some_and(|u| u.priority)
+            || !self.package_fixture_files.is_empty()
+            || !self.worker_group_files.is_empty()
+            || worker_pytest_args_have_item_filter(worker_args)
+            || worker_pytest_args_maxfail(worker_args).is_some()
+            || worker_args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--ff" | "--failed-first"))
+        {
+            return;
+        }
+        let units = self.hermetic.make_contiguous();
+        let position = units.iter().position(|unit| {
+            let [file] = unit.paths.as_slice() else {
+                return false;
+            };
+            unit.shard_total == 1
+                && unit.explicit_nodeids.is_none()
+                && unit.exclude_nodeids.is_none()
+                && unit.speculative_custom_paths.is_empty()
+                && tree
+                    .get(file)
+                    .and_then(|data| std::str::from_utf8(data).ok())
+                    .is_some_and(|code| {
+                        ["pluginmanager.unregister", "pluginmanager.register"]
+                            .iter()
+                            .any(|name| {
+                                crate::discovery::contains_py_call_outside_strings(code, name)
+                            })
+                    })
+        });
+        if let Some(i) = position {
+            units[..=i].rotate_right(1);
+            units[0].priority = true;
+        }
     }
 
     /// Start at most one intact unit early, before unrelated imports can taint
@@ -1472,7 +1559,10 @@ impl AffinityWorkQueue {
         files: &[DiscoveredFile],
         grouping: &crate::discovery::PackageGrouping,
     ) {
-        if grouping.collection != crate::discovery::collection_hooks::CollectionScope::Independent {
+        self.collection_wrappers
+            .clone_from(&grouping.collection_wrappers);
+        self.schedule_diagnostics.collection_hook_scope = grouping.collection;
+        if grouping.collection != crate::protocol::CollectionScope::Independent {
             self.inventory_unit = self
                 .hermetic
                 .front()
@@ -1534,7 +1624,15 @@ impl AffinityWorkQueue {
             }
         }
         crate::protocol::UnitCollection {
+            full_inventory: self.inventory_unit.is_some(),
+            inventory_splits: self
+                .inventory
+                .as_ref()
+                .filter(|_| unit.shard_total > 1)
+                .map(|plan| plan.splits.clone())
+                .unwrap_or_default(),
             collection_nodeids,
+            collection_wrappers: self.collection_wrappers.clone(),
             check_package_scope: self.check_package_scope(unit),
         }
     }
@@ -1548,7 +1646,7 @@ impl AffinityWorkQueue {
         let roots: BTreeSet<_> = unit
             .paths
             .iter()
-            // Finish hooks may join complete shards after collection. Every
+            // Finish hooks may join files after collection. Every
             // declared root in this inventory can move to the elected owner.
             // Match exact roots so undeclared parent scopes still warn.
             .filter_map(|path| self.package_fixture_files.get(path))
@@ -1562,29 +1660,20 @@ impl AffinityWorkQueue {
         self.inventory_unit.as_ref()
     }
 
-    pub(crate) fn inventory_agrees(&mut self, digest: Option<String>) -> bool {
-        let Some(digest) = digest.filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        if let Some(first) = &self.inventory_digest {
-            return first == &digest;
-        }
-        self.inventory_digest = Some(digest);
-        true
-    }
-
-    pub(crate) fn pending_inventory_shard(&self) -> bool {
-        !self.inventory_positions.is_empty()
+    pub(crate) fn pending_inventory_session(&self) -> bool {
+        self.inventory.is_some()
             && self
                 .hermetic
                 .front()
                 .or(self.sqlite_django.front())
-                .is_some_and(|unit| unit.retry_attempt == 0)
+                .is_some_and(|unit| unit.shard_total > 1)
     }
 
     pub(crate) fn shard_positions(&self, unit: &WorkUnit) -> Vec<usize> {
-        if unit.shard_total > 1 && unit.paths.len() > 1 {
-            return self.inventory_positions.clone();
+        if unit.shard_total > 1
+            && let Some(plan) = &self.inventory
+        {
+            return plan.roots.clone();
         }
         if let [path] = unit.paths.as_slice()
             && unit.shard_total > 1
@@ -1682,7 +1771,7 @@ impl AffinityWorkQueue {
     ) -> usize {
         // Each full collection needs its own pytest session. Having a single
         // compatible worker for this scope cannot serve all the replicas.
-        if self.pending_inventory_shard() {
+        if self.pending_inventory_session() {
             let available = workers
                 .iter()
                 .filter(|(lane, loaded, tainted)| {
@@ -1905,7 +1994,14 @@ impl AffinityWorkQueue {
                         true
                     };
 
-                    if let Some(pos) = dq.iter().position(|u| u.priority && is_ok(u)) {
+                    // Priority work is a prefix in every lane unless a recovery
+                    // put ordinary work ahead of it. Searching the full tail for
+                    // every dispatch makes even a queue with no priorities quadratic.
+                    if let Some(pos) = dq
+                        .iter()
+                        .take_while(|u| u.priority || self.interleaved_priorities)
+                        .position(|u| u.priority && is_ok(u))
+                    {
                         return Some(pos);
                     }
                     if !warm_files.is_empty() && dq.len() > 1 {
@@ -2070,11 +2166,13 @@ impl AffinityWorkQueue {
     /// Push a recovery/rerun unit to the front of its affinity queue so stragglers resolve fast.
     pub fn push_front(&mut self, unit: WorkUnit) {
         self.cancel_second_turns();
-        match unit.lane {
-            ResourceLane::Hermetic => self.hermetic.push_front(unit),
-            ResourceLane::SqliteDjango => self.sqlite_django.push_front(unit),
-            ResourceLane::SerialExternal => self.serial_external.push_front(unit),
-        }
+        let queue = match unit.lane {
+            ResourceLane::Hermetic => &mut self.hermetic,
+            ResourceLane::SqliteDjango => &mut self.sqlite_django,
+            ResourceLane::SerialExternal => &mut self.serial_external,
+        };
+        self.interleaved_priorities |= !unit.priority && queue.front().is_some_and(|u| u.priority);
+        queue.push_front(unit);
     }
 
     #[must_use]
@@ -2409,49 +2507,6 @@ pub(crate) fn fixture_affinity_groups<'a>(
     components.into_values().collect()
 }
 
-/// Balance whole ownership components, never item ordinals. The assignment
-/// follows the actual collection path order, including priority reordering.
-fn inventory_shards(
-    files: &[DiscoveredFile],
-    groups: &WorkerGroups,
-    history: &TimingHistory,
-    workers: usize,
-    paths: &[String],
-) -> (Vec<usize>, Vec<f64>) {
-    let mut components = fixture_affinity_groups(files, groups);
-    components.extend(
-        files
-            .iter()
-            .filter(|f| !needs_fixture_affinity(f, groups))
-            .map(|f| vec![f]),
-    );
-    let mut jobs: Vec<_> = components
-        .into_iter()
-        .map(|group| {
-            let cost = group
-                .iter()
-                .map(|file| estimate_file_ms(file, history).max(1.0))
-                .sum::<f64>();
-            (cost, group)
-        })
-        .collect();
-    jobs.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut loads = vec![0.0_f64; workers.min(jobs.len())];
-    let mut owners = HashMap::with_capacity(files.len());
-    for (cost, group) in jobs {
-        let (index, load) = loads
-            .iter_mut()
-            .enumerate()
-            .min_by(|a, b| a.1.total_cmp(b.1))
-            .expect("at least one inventory worker");
-        *load += cost;
-        for file in group {
-            owners.insert(file.rel_path.as_str(), index);
-        }
-    }
-    (paths.iter().map(|p| owners[p.as_str()]).collect(), loads)
-}
-
 fn needs_fixture_affinity(file: &DiscoveredFile, worker_groups: &WorkerGroups) -> bool {
     !file.package_fixture_roots.is_empty() || worker_groups.contains_key(&file.rel_path)
 }
@@ -2634,7 +2689,10 @@ fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
         ResourceLane::SerialExternal => 500.0,
     };
     let import_prior = (f.line_count as f64) * 0.08;
-    (f.estimated_tests as f64 * per_test + import_prior).max(15.0)
+    // Apply the blocking-I/O prior only to observed decorated cases, without
+    // assuming every parameter in a mixed file starts an interpreter.
+    let (subprocess_tests, _, _) = crate::discovery::recorded_sharding_hints(&f.abs_path);
+    (f.estimated_tests as f64 * per_test + import_prior + subprocess_tests as f64 * 120.).max(15.0)
 }
 
 fn unit_non_isolated_conftests<'a>(
@@ -3030,6 +3088,7 @@ fn compute_file_shard_count(
     median_tests: usize,
     worker_test_share: f64,
     allow_module_fixture_sharding: bool,
+    full_inventory: bool,
 ) -> usize {
     if crate::discovery::has_stateful_class(&f.abs_path) {
         // Keep files with stateful class lifecycle hooks (`setup_class`/`setUpClass`/
@@ -3041,7 +3100,10 @@ fn compute_file_shard_count(
     }
 
     let has_history = history.file_ms.contains_key(&f.rel_path);
-    if f.has_module_fixture {
+    let (subprocess_tests, check_scope, _) = crate::discovery::recorded_sharding_hints(&f.abs_path);
+    // A speculative provider scope may be disambiguated only after *all*
+    // items and fixture closures have been indexed on each worker.
+    if f.has_module_fixture && !(full_inventory && check_scope) {
         // Sound default (R2-15): keep files using `scope="module"` or `scope="package"` fixtures
         // (inline OR inherited from ancestor `conftest.py`) unsharded so stateful module/package
         // fixtures execute exactly once per file. Opt in via `PYRN_SHARD_MODULE_FIXTURES=1` only
@@ -3062,7 +3124,7 @@ fn compute_file_shard_count(
         );
     }
 
-    compute_shard_count(
+    let shards = compute_shard_count(
         f,
         est_ms,
         has_history,
@@ -3072,7 +3134,20 @@ fn compute_file_shard_count(
         file_count,
         median_tests,
         worker_test_share,
-    )
+    );
+    if full_inventory && !has_history && subprocess_tests >= 2 {
+        // The module is already collected everywhere. Avoid bundling
+        // several expensive launches into one assignment while peers idle.
+        // The item index enforces actual fixture and group boundaries.
+        shards.max(subprocess_tests.min(workers).min(32))
+    } else if !has_history && subprocess_tests >= 2 && f.estimated_tests >= 4 {
+        // Amortize each extra module import over roughly three launches.
+        // A handful of slow parameter cases can outweigh a much larger file.
+        let target = subprocess_tests.div_ceil(3).clamp(2, 32).min(workers);
+        shards.max(target.min((f.estimated_tests / 4).max(3)))
+    } else {
+        shards
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3274,6 +3349,47 @@ mod tests {
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         }
+    }
+
+    #[test]
+    fn plugin_priority_requires_an_eligible_direct_call_and_respects_ordering() {
+        let files = ["large", "medium", "small"].map(|name| {
+            let count = if name == "small" { 1 } else { 20 };
+            progress_file(&format!("test_{name}.py"), ResourceLane::Hermetic, count)
+        });
+        let tree = pyrn_core::InMemoryTree::from_map(BTreeMap::from([
+            (
+                "test_large.py".into(),
+                b"# pluginmanager.register(x)".to_vec(),
+            ),
+            (
+                "test_medium.py".into(),
+                b"s = 'pluginmanager.register(x)'".to_vec(),
+            ),
+            (
+                "test_small.py".into(),
+                b"config.pluginmanager.unregister(name='demo')".to_vec(),
+            ),
+        ]));
+        let build =
+            || AffinityWorkQueue::build(&files, &TimingHistory::default(), 2, false, None, None).0;
+        let mut queue = build();
+        queue.prefer_plugin_registration(&tree, 2, &[]);
+        assert_eq!(queue.hermetic[0].paths, ["test_small.py"]);
+        assert!(queue.hermetic[0].priority);
+        for args in ["--maxfail=1", "-x", "-k", "--ff"] {
+            let mut queue = build();
+            queue.prefer_plugin_registration(&tree, 2, &[args.into()]);
+            assert_eq!(queue.hermetic[0].paths, ["test_large.py"]);
+        }
+        let mut queue = build();
+        queue.hermetic[0].priority = true;
+        queue.prefer_plugin_registration(&tree, 2, &[]);
+        assert_eq!(queue.hermetic[0].paths, ["test_large.py"]);
+        let mut queue = build();
+        queue.worker_group_files.insert("test_small.py".into());
+        queue.prefer_plugin_registration(&tree, 2, &[]);
+        assert_eq!(queue.hermetic[0].paths, ["test_large.py"]);
     }
 
     #[test]
@@ -3971,6 +4087,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ) >= 2,
             "stateless module-fixture outlier should shard when opt-in is enabled"
         );
@@ -3985,6 +4102,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -4000,6 +4118,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "class-scoped fixture + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -4031,6 +4150,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ) >= 2,
             "warm stateless module-fixture outlier should shard when opt-in is enabled"
         );
@@ -4045,6 +4165,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "warm stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -4060,6 +4181,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "warm class-scoped fixture + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -4314,6 +4436,124 @@ mod tests {
     }
 
     #[test]
+    fn subprocess_decorators_schedule_early_without_overriding_fixture_ownership() {
+        use crate::discovery::{
+            DiscoveryOptions, ExplicitDiscoveryEnv, discover_test_files_with_cache_report,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let tests = repo.join("tests");
+        fs::create_dir_all(&tests).unwrap();
+        fs::write(tests.join("__init__.py"), "").unwrap();
+        fs::write(
+            tests.join("helper.py"),
+            r#"import subprocess as child
+def isolated(fn):
+    def wrap():
+        child.run(["python", "-V"])
+    return wrap
+def ordinary(fn):
+    def wrap():
+        return "child.run([])"
+    return wrap
+"#,
+        )
+        .unwrap();
+        let content = "from .helper import isolated as run\n".to_owned()
+            + &(0..12)
+                .map(|i| format!("@run\ndef test_case_{i}(): pass\n"))
+                .collect::<String>();
+        fs::write(tests.join("test_children.py"), &content).unwrap();
+        for (name, cases) in [
+            ("literal", "[1, 2, 3, 4, 5, 6, 7]"),
+            ("dynamic", "make_cases()"),
+            ("indirect", "[1, 2, 3, 4, 5, 6, 7], indirect=True"),
+            ("scoped", "[1, 2, 3, 4, 5, 6, 7], scope='module'"),
+        ] {
+            fs::write(
+                tests.join(format!("test_{name}.py")),
+                format!("import pytest\nfrom .helper import isolated as run\n@pytest.mark.parametrize('mode', {cases})\n@run\ndef test_one(mode): pass\n"),
+            ).unwrap();
+        }
+        fs::write(
+            tests.join("test_text.py"),
+            content.replace("isolated", "ordinary"),
+        )
+        .unwrap();
+        fs::write(tests.join("test_state.py"), format!(
+            "import pytest\n@pytest.fixture(scope='module', autouse=True)\ndef setup(): pass\n{content}"
+        )).unwrap();
+        fs::write(
+            tests.join("test_late.py"),
+            format!("def test_lookup(request): request.getfixturevalue(name)\n{content}"),
+        )
+        .unwrap();
+        // A recognized provider whose startup can register additional fixtures.
+        let site = tmp.path().join("venv/Lib/site-packages");
+        fs::create_dir_all(site.join("pytest_codspeed")).unwrap();
+        fs::write(site.join("pytest_codspeed/plugin.py"), "").unwrap();
+        let search = site.to_string_lossy();
+        for plugins in [None, Some("pytest_codspeed.plugin")] {
+            let report = discover_test_files_with_cache_report(
+                &repo,
+                &[],
+                None,
+                &Default::default(),
+                &DiscoveryOptions::default(),
+                &ExplicitDiscoveryEnv {
+                    disable_plugin_autoload: true,
+                    plugins,
+                    pythonpath: Some(&search),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let cold = TimingHistory::default();
+            let file = |path: &str| report.files.iter().find(|f| f.rel_path == path).unwrap();
+            let count = |f: &DiscoveredFile, inventory| {
+                compute_file_shard_count(
+                    f,
+                    estimate_file_ms(f, &cold),
+                    &cold,
+                    8,
+                    20_000.,
+                    300,
+                    5,
+                    200.,
+                    false,
+                    inventory,
+                )
+            };
+            let children = file("tests/test_children.py");
+            let text = file("tests/test_text.py");
+            assert!(estimate_file_ms(children, &cold) > estimate_file_ms(text, &cold));
+            assert_eq!(
+                count(children, false),
+                if plugins.is_some() { 1 } else { 3 }
+            );
+            assert_eq!(count(children, true), 8);
+            let literal = file("tests/test_literal.py");
+            assert_eq!(
+                crate::discovery::recorded_sharding_hints(&literal.abs_path).0,
+                7
+            );
+            assert_eq!(count(literal, false), if plugins.is_some() { 1 } else { 3 });
+            assert_eq!(count(literal, true), 7);
+            for name in ["dynamic", "indirect", "scoped"] {
+                let control = file(&format!("tests/test_{name}.py"));
+                assert_eq!(
+                    crate::discovery::recorded_sharding_hints(&control.abs_path).0,
+                    0
+                );
+                assert_eq!(count(control, true), 1);
+            }
+            assert_eq!(count(text, true), 1);
+            assert_eq!(count(file("tests/test_state.py"), true), 1);
+            assert_eq!(count(file("tests/test_late.py"), true), 1);
+        }
+    }
+
+    #[test]
     fn collection_reflection_single_worker_reaches_past_lookahead() {
         let mut history = TimingHistory::default();
         let files: Vec<_> = (0..40)
@@ -4423,7 +4663,27 @@ mod tests {
             },
         );
         // Slot zero prefers a producer, but only b has a verified compatible scope.
-        assert_eq!(pop(&mut scoped, 0, &warm, &BTreeSet::from([dir])), b);
+        let loaded = BTreeSet::from([dir.clone()]);
+        assert_eq!(pop(&mut scoped, 0, &warm, &loaded), b);
+
+        // A send failure can put a normal unit in front of compatible priority
+        // work. Even a warm recovery must still yield to that priority.
+        let mut recovered = build();
+        for path in [&a, &d] {
+            recovered.file_conftest_scopes.insert(
+                path.clone(),
+                FileConftestScope {
+                    parent_dir: dir.clone(),
+                    non_isolated_conftests: BTreeSet::new(),
+                },
+            );
+        }
+        recovered.hermetic[0].priority = true;
+        let retry = recovered.hermetic.pop_back().unwrap();
+        assert_eq!(retry.paths, std::slice::from_ref(&d));
+        recovered.push_front(retry);
+        assert_eq!(pop(&mut recovered, 0, &sticky, &loaded), a);
+        assert_eq!(pop(&mut recovered, 0, &sticky, &loaded), d);
     }
 
     #[test]
