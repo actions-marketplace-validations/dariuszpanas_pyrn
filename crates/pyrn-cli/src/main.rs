@@ -30,12 +30,14 @@ use pyrn_core::{
     TreeSource, plan_python_tests, replay_git_history,
 };
 use pyrn_runner::{
-    CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, RunReport,
-    TimingHistory, UnifiedRunOptions, UnifiedRunOutcome, analyze_plan_bottlenecks,
-    build_compact_receipt, clean_canonical_path, collect_doctor_report, daemon_status, daemon_stop,
-    detect_live_progress_enabled, emit_metrics_kv, execute_unified_run_with_empty_exit_code,
-    format_metrics_kv, normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
-    resolve_python_exe_for_project, serve_daemon, write_junit_xml,
+    BackendMode, CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures,
+    LastFailedStore, NativePytestPassthroughConfig, RunConfig, RunReport, TimingHistory,
+    UnifiedRunOptions, UnifiedRunOutcome, analyze_plan_bottlenecks, build_compact_receipt,
+    clean_canonical_path, collect_doctor_report, daemon_status, daemon_stop,
+    detect_live_progress_enabled, emit_metrics_kv, execute_native_pytest_passthrough,
+    execute_unified_run_with_empty_exit_code, format_metrics_kv, normalize_ignore_entries,
+    open_cas_cache_recovering, remove_cas_db_files, resolve_python_exe_for_project, run_qualify,
+    serve_daemon, write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -71,6 +73,8 @@ struct Cli {
 enum Commands {
     /// Execute tests using isolated cold or warm-daemon workers with optional TIA and CAS caching.
     Run(Box<RunArgs>),
+    /// Compare `pyrn` against native `pytest` on the same test selection and report parity/speedup.
+    Qualify(QualifyArgs),
     /// Validate outgoing commits using pre-commit metadata or native Git pre-push input.
     PrePush(pre_push::PrePushArgs),
     /// Run pure in-memory symbol-level Python Test Impact Analysis without executing tests.
@@ -98,6 +102,23 @@ enum ProgressArg {
     Auto,
     Log,
     Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Pyrn,
+    Pytest,
+}
+
+impl From<BackendArg> for BackendMode {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Pyrn => Self::Pyrn,
+            BackendArg::Pytest => Self::Pytest,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -145,6 +166,14 @@ struct RunArgs {
     /// Route test execution through a running warm persistent daemon (`pyrn daemon start`).
     #[arg(long)]
     daemon: bool,
+
+    /// Execution backend (`auto`, `pyrn`, or `pytest`). Defaults to `[runner].backend` in `.pyrn.toml` (`auto`).
+    #[arg(long, value_enum)]
+    backend: Option<BackendArg>,
+
+    /// Test file path or glob pattern quarantined to native `pytest` while remaining files run in PyRN (repeatable).
+    #[arg(long = "pytest-files", value_name = "PATTERN")]
+    pytest_files: Vec<String>,
 
     /// Cache & daemon isolation role (`agent` or `verify`).
     #[arg(long, default_value = "agent")]
@@ -292,6 +321,12 @@ struct RunArgs {
     #[arg(long, hide = true)]
     list_pytest_markers: bool,
 
+    #[arg(long = "fixtures", hide = true)]
+    list_pytest_fixtures: bool,
+
+    #[arg(long = "fixtures-per-test", hide = true)]
+    list_pytest_fixtures_per_test: bool,
+
     /// Load a pytest plugin or disable it with no:NAME (repeatable).
     #[arg(short = 'p', value_name = "PLUGIN")]
     plugins: Vec<String>,
@@ -310,6 +345,9 @@ struct RunArgs {
 
     #[arg(long, hide = true)]
     pdb: bool,
+
+    #[arg(skip)]
+    pytest_interactive_debug: bool,
 
     /// Pytest keyword expression (`-k`).
     #[arg(short = 'k', long = "keyword")]
@@ -452,6 +490,37 @@ struct RunArgs {
     targets: Vec<String>,
 
     /// Extra pytest arguments after `--`. Coverage and JUnit reports are merged across workers.
+    #[arg(last = true)]
+    extra_pytest_args: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct QualifyArgs {
+    /// Project root. By default, search upward while selecting tests from the current directory.
+    #[arg(long, aliases = ["project", "rootdir"])]
+    repo: Option<PathBuf>,
+
+    /// Python interpreter executable. Defaults to an active or project environment with pytest.
+    #[arg(long, env = "PYRN_PYTHON")]
+    python: Option<String>,
+
+    /// Worker count for `pyrn`: `auto` (physical cores + cgroup budget) or explicit integer `N` (short alias `-n`).
+    #[arg(
+        short = 'w',
+        short_alias = 'n',
+        long = "workers",
+        default_value = "auto"
+    )]
+    workers: String,
+
+    /// Print structured JSON qualification report to stdout instead of human output.
+    #[arg(long)]
+    json: bool,
+
+    /// Target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`).
+    targets: Vec<String>,
+
+    /// Extra pytest arguments passed identically to both `pytest` and `pyrn` after `--`.
     #[arg(last = true)]
     extra_pytest_args: Vec<String>,
 }
@@ -1154,50 +1223,319 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         &mut args.extra_pytest_args,
         env_addopts.as_deref(),
     )?;
-    // A marker listing runs pytest in the original invocation directory,
-    // while worker targets are made project-relative during resolution.
+    // Interactive and inspection invocations run pytest in the original invocation directory,
+    // while worker targets and ignores are made project-relative during resolution.
     let original_targets = args.targets.clone();
+    let original_ignore = args.ignore.clone();
+    let original_ignore_glob = args.ignore_glob.clone();
     let (project_root, invocation_dir) = run_location::resolve(&mut args)?;
     let report_dir = invocation_dir
         .as_ref()
         .map_or_else(|| project_root.clone(), |dir| project_root.join(dir));
+    // Capture explicit CLI coverage/JUnit intent before `apply_configured_reports` merges
+    // `pytest.ini` / `PYTEST_ADDOPTS` defaults so passthrough runs reject explicit incompatible
+    // CLI flags without breaking repos whose `addopts` configure `--cov` or `--junitxml`.
+    let explicit_cli_junit = args.junitxml.is_some()
+        || args
+            .extra_pytest_args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| {
+                matches!(a.as_str(), "--junitxml" | "--junit-xml")
+                    || a.starts_with("--junitxml=")
+                    || a.starts_with("--junit-xml=")
+            });
+    let explicit_cli_cov = !args.no_cov
+        && (args.cov_sysmon
+            || args.cov_branch
+            || args.cov_append
+            || args.cov_out.is_some()
+            || !args.cov.is_empty()
+            || !args.cov_source.is_empty()
+            || !args.cov_include.is_empty()
+            || !args.cov_omit.is_empty()
+            || args.cov_config.is_some()
+            || !args.cov_report.is_empty()
+            || args.cov_fail_under.is_some()
+            || args
+                .extra_pytest_args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    a != "--cov-reset"
+                        && (a == "--cov" || a.starts_with("--cov=") || a.starts_with("--cov-"))
+                }));
     report_options::apply_configured_reports(
         &mut args,
         &project_root,
         &report_dir,
         env_addopts.as_deref(),
     )?;
-    if args.list_pytest_markers {
-        if args.json || args.ndjson || args.json_out.is_some() {
-            bail!("pytest --markers produces text. Remove JSON output options to list markers");
+    let project_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
+    let requested_backend = args
+        .backend
+        .map(BackendMode::from)
+        .unwrap_or(project_pyrn_cfg.backend);
+    let wants_markers = args.list_pytest_markers;
+    let wants_fixtures = args.list_pytest_fixtures || args.list_pytest_fixtures_per_test;
+    let wants_debug = args.pdb || args.pytest_interactive_debug;
+    if wants_markers || wants_fixtures || wants_debug {
+        if requested_backend == BackendMode::Pyrn {
+            if wants_debug {
+                bail!(
+                    "interactive debugging requires a foreground terminal and native pytest. Use --backend=auto, --backend=pytest, or python -m pytest --pdb / --trace"
+                );
+            }
+            bail!(
+                "pytest --markers / --fixtures requires native pytest. Use --backend=auto or --backend=pytest"
+            );
+        }
+        if args.json
+            || args.ndjson
+            || args.json_out.is_some()
+            || args.receipt_out.is_some()
+            || args.metrics_kv
+        {
+            if wants_debug {
+                bail!(
+                    "interactive debugging (--pdb / --trace) requires a foreground terminal and cannot be combined with structured JSON/NDJSON/receipt/metrics output"
+                );
+            }
+            bail!(
+                "pytest --markers / --fixtures produces text. Remove structured JSON/NDJSON/receipt/metrics output options to list markers or fixtures"
+            );
+        }
+        if explicit_cli_cov {
+            bail!(
+                "interactive debugging or pytest inspection flags cannot be combined with explicit coverage options"
+            );
+        }
+        if !wants_debug && explicit_cli_junit {
+            bail!(
+                "pytest --markers / --fixtures lists metadata without running tests and cannot be combined with --junitxml"
+            );
+        }
+        if args.daemon
+            || args.cache
+            || args.tia
+            || args.base.is_some()
+            || !args.changed.is_empty()
+            || args.trace
+            || args.trace_out.is_some()
+            || args.reruns > 0
+        {
+            bail!(
+                "interactive debugging or pytest inspection flags cannot be combined with --daemon, --cache, --tia, --trace, or --reruns"
+            );
         }
         let python = resolve_python_exe(&project_root, args.python.as_deref())?;
-        if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python).await {
+        if requested_backend != BackendMode::Pytest
+            && let Err(error) =
+                pyrn_runner::diagnostics::check_runtime(&project_root, &python).await
+        {
             return Ok(runtime_error("run", false, &error));
         }
-        let mut cmd = std::process::Command::new(python);
-        cmd.current_dir(report_dir)
-            .args(["-m", "pytest", "--markers"]);
-        if let Some(file) = args.config_file {
-            cmd.arg("-c").arg(file);
+        let capture_method = match args.capture.as_deref() {
+            Some(raw) => Some(validate_capture_method(raw)?),
+            None => None,
+        };
+        let mut passthrough_args = Vec::new();
+        if wants_markers && !args.extra_pytest_args.iter().any(|a| a == "--markers") {
+            passthrough_args.push("--markers".to_owned());
+        }
+        if args.list_pytest_fixtures && !args.extra_pytest_args.iter().any(|a| a == "--fixtures") {
+            passthrough_args.push("--fixtures".to_owned());
+        }
+        if args.list_pytest_fixtures_per_test
+            && !args
+                .extra_pytest_args
+                .iter()
+                .any(|a| a == "--fixtures-per-test")
+        {
+            passthrough_args.push("--fixtures-per-test".to_owned());
+        }
+        if args.pdb && !args.extra_pytest_args.iter().any(|a| a == "--pdb") {
+            passthrough_args.push("--pdb".to_owned());
+        }
+        if let Some(markers) = args.markers {
+            passthrough_args.extend(["-m".to_owned(), markers]);
+        }
+        if let Some(keyword) = args.keyword {
+            passthrough_args.extend(["-k".to_owned(), keyword]);
+        }
+        if args.exitfirst {
+            passthrough_args.push("-x".to_owned());
+        } else if let Some(maxfail) = args.maxfail.filter(|&n| n > 0) {
+            passthrough_args.push(format!("--maxfail={maxfail}"));
+        }
+        let mut last_failed_nodeids: Option<Vec<String>> = None;
+        if wants_debug {
+            if args.last_failed || args.failed_first {
+                let cacheprovider_disabled =
+                    args.plugins.iter().any(|p| p.trim() == "no:cacheprovider")
+                        || args
+                            .extra_pytest_args
+                            .iter()
+                            .take_while(|a| a.as_str() != "--")
+                            .any(|a| a == "no:cacheprovider" || a == "-pno:cacheprovider");
+                if cacheprovider_disabled {
+                    bail!(
+                        "interactive debugging with --lf / --ff cannot be combined with -p no:cacheprovider"
+                    );
+                }
+                let role = SlotRole::parse(&args.role)?;
+                let layout = CacheLayout::prepare(
+                    args.cache_dir.as_deref(),
+                    role,
+                    &project_root,
+                    &python,
+                    "",
+                )?;
+                let lf_store =
+                    LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+                if args.last_failed {
+                    if lf_store.is_empty() {
+                        if matches!(args.lfnf, LfnfArg::None) {
+                            return Ok(0);
+                        }
+                    } else {
+                        let mut nids: Vec<String> = lf_store
+                            .failed_by_file
+                            .values()
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        nids.sort();
+                        nids.dedup();
+                        last_failed_nodeids = Some(nids);
+                        passthrough_args.push("--lf".to_owned());
+                        passthrough_args.push(match args.lfnf {
+                            LfnfArg::All => "--lfnf=all".to_owned(),
+                            LfnfArg::None => "--lfnf=none".to_owned(),
+                        });
+                    }
+                } else if args.failed_first && !lf_store.is_empty() {
+                    let mut nids: Vec<String> = lf_store
+                        .failed_by_file
+                        .values()
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    nids.sort();
+                    nids.dedup();
+                    last_failed_nodeids = Some(nids);
+                    passthrough_args.push("--ff".to_owned());
+                }
+            }
+            if let Some(junit_path) = args.junitxml
+                && !args
+                    .extra_pytest_args
+                    .iter()
+                    .take_while(|a| a.as_str() != "--")
+                    .any(|a| {
+                        matches!(a.as_str(), "--junitxml" | "--junit-xml")
+                            || a.starts_with("--junitxml=")
+                            || a.starts_with("--junit-xml=")
+                    })
+            {
+                let dest = if junit_path.is_absolute() {
+                    junit_path
+                } else {
+                    report_dir.join(junit_path)
+                };
+                passthrough_args.push(format!("--junitxml={}", dest.display()));
+                if args.junit_suite_name != "pyrn"
+                    && !args
+                        .override_ini
+                        .iter()
+                        .any(|p| p.trim_start().starts_with("junit_suite_name="))
+                {
+                    passthrough_args.extend([
+                        "-o".to_owned(),
+                        format!("junit_suite_name={}", args.junit_suite_name),
+                    ]);
+                }
+            }
+            if let Some(durations) = args.durations {
+                passthrough_args.push(format!("--durations={durations}"));
+            }
+        }
+        if args.collect_only {
+            passthrough_args.push("--collect-only".to_owned());
         }
         for plugin in args.plugins {
-            cmd.arg("-p").arg(plugin);
+            passthrough_args.extend(["-p".to_owned(), plugin]);
+        }
+        if args.showlocals {
+            passthrough_args.push("--showlocals".to_owned());
+        }
+        if let Some(chars) = args.report_chars {
+            passthrough_args.push(format!("-r{chars}"));
+        }
+        if let Some(color) = args.color {
+            passthrough_args.push(format!("--color={color}"));
+        }
+        if args.tb == TracebackStyle::Native {
+            passthrough_args.push("--tb=native".to_owned());
+        }
+        passthrough_args.extend(std::iter::repeat_n(
+            "-q".to_owned(),
+            usize::from(args.quiet),
+        ));
+        passthrough_args.extend(std::iter::repeat_n(
+            "-v".to_owned(),
+            usize::from(args.verbose),
+        ));
+        for item in args.deselect {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.extend(["--deselect".to_owned(), trimmed.to_owned()]);
+            }
         }
         for pair in args.override_ini {
-            cmd.arg("-o").arg(pair);
+            let trimmed = pair.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.extend(["-o".to_owned(), trimmed.to_owned()]);
+            }
         }
-        cmd.args(
-            args.extra_pytest_args
-                .into_iter()
-                .filter(|arg| arg != "--markers"),
-        );
-        cmd.args(original_targets);
-        return Ok(cmd
-            .status()
-            .context("list pytest markers")?
-            .code()
-            .unwrap_or(2));
+        for item in args.pythonwarnings {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.extend(["-W".to_owned(), trimmed.to_owned()]);
+            }
+        }
+        if let Some(method) = capture_method {
+            passthrough_args.push(format!("--capture={method}"));
+        }
+        if args.no_capture {
+            passthrough_args.push("-s".to_owned());
+        }
+        for item in original_ignore {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.push(format!("--ignore={trimmed}"));
+            }
+        }
+        for item in original_ignore_glob {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.push(format!("--ignore-glob={trimmed}"));
+            }
+        }
+        passthrough_args.extend(args.extra_pytest_args);
+        passthrough_args.extend(original_targets);
+        return execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
+            project_root,
+            cwd: report_dir,
+            python_exe: python,
+            config_file: args.config_file,
+            args: passthrough_args,
+            env_overrides: BTreeMap::new(),
+            interactive_tty: wants_debug,
+            pin_rootdir: invocation_dir.is_none(),
+            last_failed_nodeids,
+        })
+        .await;
     }
     let role = SlotRole::parse(&args.role)?;
     let tier = ConfidenceTier::parse(&args.tier)?;
@@ -1418,7 +1756,34 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             return Err(error);
         }
     };
-    if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await {
+    let has_hybrid_pytest_files = !pyrn_runner::collect_effective_pytest_files(
+        &project_root,
+        &project_pyrn_cfg.pytest_files,
+        &args.pytest_files,
+    )
+    .is_empty();
+    let defer_auto_runtime_check = pyrn_runner::BackendSelectionInputs {
+        requested: requested_backend,
+        daemon: args.daemon,
+        cache: args.cache,
+        tia: tia_enabled,
+        trace: trace_enabled,
+        reruns: args.reruns,
+        last_failed: args.last_failed,
+        failed_first: args.failed_first,
+        workers,
+        interactive_or_inspection: false,
+        requires_pyrn_runtime: project_pyrn_cfg.xdist_worker_id
+            || project_pyrn_cfg.follow_python_children
+            || project_pyrn_cfg.django_settings_module.is_some(),
+        extra_pytest_args: &extra_pytest_args,
+    }
+    .can_defer_auto_runtime_check(has_hybrid_pytest_files);
+    if requested_backend != BackendMode::Pytest
+        && !defer_auto_runtime_check
+        && let Err(error) =
+            pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await
+    {
         return Ok(runtime_error("run", args.json || args.ndjson, &error));
     }
     let opts = UnifiedRunOptions {
@@ -1478,6 +1843,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             speculative_custom_files: None,
             explicit_init_paths: None,
         },
+        backend: args.backend.map(BackendMode::from),
         daemon: args.daemon,
         tia: tia_enabled,
         cache: args.cache,
@@ -1490,14 +1856,23 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         commit_sha: args.commit_sha,
         tia_exclude: args.tia_exclude,
         exempt_dynamic_imports: args.exempt_dynamic_import,
+        pytest_files: args.pytest_files,
+        disable_hybrid_lane: false,
     };
 
-    let mut outcome = Box::pin(execute_unified_run_with_empty_exit_code(
+    let mut outcome = match Box::pin(execute_unified_run_with_empty_exit_code(
         &opts,
         None,
         empty_exit_code,
     ))
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) if error.is::<pyrn_runner::diagnostics::UnsupportedRuntime>() => {
+            return Ok(runtime_error("run", args.json || args.ndjson, &error));
+        }
+        Err(error) => return Err(error),
+    };
     // A presentation preference need not restart a warm worker or change its filters.
     if !outcome.report.warnings.is_empty() || outcome.report.warnings_dropped > 0 {
         outcome.report.warnings_suppressed |= args.disable_warnings;
@@ -1523,6 +1898,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         let mut envelope = json!({
             "schema_version": "pyrn.v1",
             "command": "run",
+            "backend": outcome.backend.as_str(),
             "ok": outcome.report.exit_code == 0,
             "exit_code": outcome.report.exit_code,
             "empty_selection": is_empty_selection,
@@ -1543,6 +1919,9 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             );
         }
         if let Some(obj) = envelope.as_object_mut() {
+            if let Some(ref hybrid) = outcome.report.hybrid_lane {
+                obj.insert("hybrid_lane".to_owned(), json!(hybrid));
+            }
             if outcome.cas_reads_bypassed {
                 obj.insert("cas_reads_bypassed".to_owned(), json!(true));
             }
@@ -2214,6 +2593,8 @@ tainted_markers = []\n\
 tainted_fixtures = [\"live_server\"]\n\
 \n\
 [runner]\n\
+# backend = \"auto\"  # Execution backend: \"auto\", \"pyrn\", or \"pytest\"\n\
+# pytest_files = []  # Test file paths or globs quarantined to native pytest lane\n\
 worker_mem_mb = 300\n\
 # xdist_worker_id = true  # Export PYTEST_XDIST_WORKER=gw<slot> for per-worker resources\n\
 # follow_python_children = true  # Verify inputs from supported pyrn.child calls\n\
@@ -2407,10 +2788,109 @@ fn cmd_replay_git(args: ReplayGitArgs, plain: bool) -> Result<i32> {
     Ok(0)
 }
 
+#[derive(serde::Serialize)]
+struct QualifyJsonOutput<'a> {
+    schema_version: &'static str,
+    command: &'static str,
+    #[serde(flatten)]
+    report: &'a pyrn_runner::QualifyReport,
+}
+
+async fn cmd_qualify(mut args: QualifyArgs, plain: bool) -> Result<i32> {
+    let as_json = args.json;
+    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    let mut config_file: Option<PathBuf> = None;
+    if let Err(error) = pyrn_runner::discovery::normalize_run_config_file(
+        &mut config_file,
+        &mut args.extra_pytest_args,
+        env_addopts.as_deref(),
+    ) {
+        return if as_json {
+            Ok(runtime_error("qualify", true, &error))
+        } else {
+            Err(error)
+        };
+    }
+    let (project_root, invocation_dir) = match run_location::resolve_paths(
+        args.repo.as_deref(),
+        &mut config_file,
+        &mut args.python,
+        &mut args.targets,
+        &mut [],
+        &mut [],
+        &mut [],
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return if as_json {
+                Ok(runtime_error("qualify", true, &error))
+            } else {
+                Err(error)
+            };
+        }
+    };
+    let workers = match parse_workers(&args.workers) {
+        Ok(w) => w,
+        Err(error) => {
+            return if as_json {
+                Ok(runtime_error("qualify", true, &error))
+            } else {
+                Err(error)
+            };
+        }
+    };
+    let python_exe = match resolve_python_exe(&project_root, args.python.as_deref()) {
+        Ok(python) => python,
+        Err(error) => return Ok(runtime_error("qualify", as_json, &error)),
+    };
+    if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await {
+        return Ok(runtime_error("qualify", as_json, &error));
+    }
+
+    let run_cfg = RunConfig {
+        project_root,
+        python_exe,
+        targets: args.targets,
+        config_file,
+        workers,
+        role: SlotRole::Verify,
+        tier: ConfidenceTier::FullVerified,
+        extra_pytest_args: args.extra_pytest_args,
+        env_overrides: invocation_dir
+            .map(|dir| (pyrn_runner::env_fp::INVOCATION_DIR_KEY.to_owned(), dir))
+            .into_iter()
+            .collect(),
+        ..RunConfig::default()
+    };
+
+    let report = match run_qualify(&run_cfg).await {
+        Ok(report) => report,
+        Err(error) => return Ok(runtime_error("qualify", as_json, &error)),
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&QualifyJsonOutput {
+                schema_version: "pyrn.v1",
+                command: "qualify",
+                report: &report,
+            })?
+        );
+    } else {
+        let mut out = RichOutput::new(false, plain);
+        out.render_qualify_report(&report);
+        print!("{}", out.finish());
+    }
+
+    Ok(report.exit_code)
+}
+
 async fn run_cli(cli: Cli) -> Result<i32> {
     let plain = cli.plain;
     match cli.command {
         Commands::Run(args) => Box::pin(cmd_run(*args, plain)).await,
+        Commands::Qualify(args) => Box::pin(cmd_qualify(args, plain)).await,
         Commands::PrePush(args) => {
             let Some(run_args) = pre_push::run_arguments(args)? else {
                 return Ok(0);
@@ -2616,6 +3096,7 @@ mod tests {
             cache_seeded: 0,
             resource_budget: pyrn_runner::detect_worker_budget(None, Some(1), None),
             cas_reads_bypassed: false,
+            backend: BackendMode::Pyrn,
         };
         for redact in [false, true] {
             outcome.report.daemon_startup_env = Some(BTreeMap::from([(
@@ -2886,6 +3367,33 @@ mod tests {
             Cli::try_parse_from(["pyrn", "replay-git", "--limit", "30", "--tier", "strict"])
                 .is_ok()
         );
+        let qualify_cli = Cli::try_parse_from([
+            "pyrn",
+            "qualify",
+            "--repo",
+            ".",
+            "--python",
+            "python3",
+            "-w",
+            "2",
+            "--json",
+            "tests/test_a.py",
+            "--",
+            "-k",
+            "smoke",
+        ])
+        .expect("parse pyrn qualify");
+        match qualify_cli.command {
+            Commands::Qualify(q) => {
+                assert_eq!(q.repo, Some(PathBuf::from(".")));
+                assert_eq!(q.python.as_deref(), Some("python3"));
+                assert_eq!(parse_workers(&q.workers).unwrap(), Some(2));
+                assert!(q.json);
+                assert_eq!(q.targets, vec!["tests/test_a.py"]);
+                assert_eq!(q.extra_pytest_args, vec!["-k", "smoke"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]
@@ -3486,5 +3994,52 @@ mod tests {
         partial_out.render_plan_report(&partial_plan, SlotRole::Agent, false);
         let partial_s = partial_out.finish();
         assert!(partial_s.contains("-50.0% reduction"), "got:\n{partial_s}");
+    }
+
+    #[test]
+    fn parses_backend_and_inspection_flags_on_run() {
+        for (raw, expected) in [
+            ("auto", BackendArg::Auto),
+            ("pyrn", BackendArg::Pyrn),
+            ("pytest", BackendArg::Pytest),
+        ] {
+            let cli =
+                Cli::try_parse_from(["pyrn", "run", "--backend", raw]).expect("parse backend");
+            let Commands::Run(run) = cli.command else {
+                unreachable!();
+            };
+            assert_eq!(run.backend, Some(expected));
+        }
+
+        let default_cli = Cli::try_parse_from(["pyrn", "run"]).expect("parse default backend");
+        let Commands::Run(run) = default_cli.command else {
+            unreachable!();
+        };
+        assert_eq!(run.backend, None);
+
+        let inspect = Cli::try_parse_from(["pyrn", "run", "--fixtures", "--pdb"])
+            .expect("parse inspection flags");
+        let Commands::Run(run) = inspect.command else {
+            unreachable!();
+        };
+        assert!(run.list_pytest_fixtures);
+        assert!(run.pdb);
+
+        let hybrid = Cli::try_parse_from([
+            "pyrn",
+            "run",
+            "--pytest-files",
+            "tests/legacy/*.py",
+            "--pytest-files",
+            "tests/test_old.py",
+        ])
+        .expect("parse repeatable --pytest-files");
+        let Commands::Run(run) = hybrid.command else {
+            unreachable!();
+        };
+        assert_eq!(
+            run.pytest_files,
+            vec!["tests/legacy/*.py", "tests/test_old.py"]
+        );
     }
 }

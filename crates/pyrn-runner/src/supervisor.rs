@@ -874,7 +874,10 @@ fn env_override_lookup<'a>(overrides: &'a BTreeMap<String, String>, key: &str) -
     })
 }
 
-fn build_merged_normalized_env(overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+/// Build the normalized environment map for a run by overlaying `overrides` on the process env.
+pub(crate) fn build_merged_normalized_env(
+    overrides: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let mut merged = crate::collect_normalized_env();
     for (k, v) in overrides {
         #[cfg(windows)]
@@ -1726,6 +1729,9 @@ pub(crate) struct ColdCache<'a> {
     pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
     pub(crate) seed_sources: Option<&'a dyn pyrn_core::TreeSource>,
     pub(crate) trace_for_seed_only: bool,
+    /// Defer coverage report generation and `--cov-fail-under` enforcement to a caller that
+    /// combines this run's `.coverage` output with another lane (used by hybrid quarantine mode).
+    pub(crate) skip_cov_reports: bool,
 }
 
 /// Execute a cold one-shot test run using an explicit authoritative `PyrnConfig` (e.g. from `--base`).
@@ -1773,6 +1779,28 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     ))
     .await?;
     Ok((report, streamed_live))
+}
+
+/// Execute the PyRN worker lane of a hybrid run, optionally deferring coverage report generation
+/// and threshold enforcement until both lanes' coverage shards are combined.
+pub(crate) async fn execute_cold_run_for_hybrid_lane(
+    cfg: &RunConfig,
+    skip_cov_reports: bool,
+) -> Result<RunReport> {
+    Box::pin(execute_cold_run_inner(
+        cfg,
+        None,
+        None,
+        None,
+        None,
+        ColdCache {
+            skip_cov_reports,
+            ..ColdCache::default()
+        },
+        false,
+        None,
+    ))
+    .await
 }
 
 pub(crate) fn worker_groups_for_run(
@@ -2406,7 +2434,7 @@ async fn execute_cold_run_inner(
             &cfg.cov_omit,
             &parsed_cov_reports,
             validated_fail_under,
-            cfg.collect_only,
+            cfg.collect_only || cold_cache.skip_cov_reports,
             &cfg.env_overrides,
         )
         .await?;
@@ -2424,6 +2452,7 @@ async fn execute_cold_run_inner(
                 }
             }
         } else if !cfg.collect_only
+            && !cold_cache.skip_cov_reports
             && let Some(pct) = validated_fail_under
             && report.total_collected > 0
         {
@@ -2824,8 +2853,9 @@ impl PoolExecState {
             .map(|s| Arc::new(s.iter().cloned().collect()));
 
         let testrun_uid = self.testrun_uid.clone();
+        let stream_observer = current_stream_observer();
         tokio::spawn(async move {
-            run_worker_loop(
+            let fut = run_worker_loop(
                 testrun_uid,
                 worker,
                 q,
@@ -2872,8 +2902,12 @@ impl PoolExecState {
                 prog,
                 explicit_init_paths,
                 item_checks,
-            )
-            .await
+            );
+            if let Some(observer) = stream_observer {
+                ACTIVE_STREAM_OBSERVER.scope(observer, fut).await
+            } else {
+                fut.await
+            }
         })
     }
 
@@ -2906,7 +2940,7 @@ impl PoolExecState {
 /// Watches OS interruption signals (`SIGINT`/`SIGTERM` on Unix, `Ctrl-C` on Windows) so cold runs
 /// that isolate worker processes in dedicated process groups (`process_group(0)`) still terminate
 /// and reap every worker process group cleanly when interrupted.
-struct ColdInterruptWatcher {
+pub(crate) struct ColdInterruptWatcher {
     #[cfg(unix)]
     sigint: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
@@ -2915,7 +2949,7 @@ struct ColdInterruptWatcher {
 }
 
 impl ColdInterruptWatcher {
-    fn register(cancel_notify: Option<Arc<Notify>>) -> Self {
+    pub(crate) fn register(cancel_notify: Option<Arc<Notify>>) -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -2931,7 +2965,7 @@ impl ColdInterruptWatcher {
         }
     }
 
-    async fn recv(&mut self) {
+    pub(crate) async fn recv(&mut self) {
         let notify = self.cancel_notify.clone();
         let wait_notify = async move {
             match notify {
@@ -3644,6 +3678,7 @@ impl PoolExecState {
             ),
             schedule_diagnostics: Some(schedule_diagnostics),
             bottlenecks: Vec::new(),
+            hybrid_lane: None,
         };
 
         Ok((report, surviving_workers))
@@ -6124,7 +6159,59 @@ pub(crate) fn find_daemon_root_seed_anchor(project_root: &Path) -> Option<PathBu
         .map(|anchor| map_to_project_root(project_root, &canon_root, &anchor))
 }
 
+/// Internal message delivered to a task-scoped facade event observer without writing to stdout.
+#[derive(Clone, Debug)]
+pub(crate) enum FacadeStreamMsg {
+    BackendSelected {
+        backend: pyrn_core::BackendMode,
+        reason: String,
+        hybrid_lane: Option<crate::protocol::HybridLaneSummary>,
+    },
+    Stream(StreamEvent),
+}
+
+pub(crate) type StreamObserver = Arc<dyn Fn(FacadeStreamMsg) + Send + Sync>;
+
+tokio::task_local! {
+    static ACTIVE_STREAM_OBSERVER: StreamObserver;
+}
+
+pub(crate) async fn scope_stream_observer<F, T>(observer: StreamObserver, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ACTIVE_STREAM_OBSERVER.scope(observer, fut).await
+}
+
+pub(crate) fn current_stream_observer() -> Option<StreamObserver> {
+    ACTIVE_STREAM_OBSERVER.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn has_active_stream_observer() -> bool {
+    ACTIVE_STREAM_OBSERVER.try_with(|_| ()).is_ok()
+}
+
+pub(crate) fn emit_backend_selected(
+    backend: pyrn_core::BackendMode,
+    reason: impl Into<String>,
+    hybrid_lane: Option<crate::protocol::HybridLaneSummary>,
+) {
+    let _ = ACTIVE_STREAM_OBSERVER.try_with(|observer| {
+        observer(FacadeStreamMsg::BackendSelected {
+            backend,
+            reason: reason.into(),
+            hybrid_lane,
+        });
+    });
+}
+
 pub fn emit_stream(ev: &StreamEvent) {
+    if ACTIVE_STREAM_OBSERVER
+        .try_with(|observer| observer(FacadeStreamMsg::Stream(ev.clone())))
+        .is_ok()
+    {
+        return;
+    }
     if let Ok(line) = serde_json::to_string(ev) {
         println!("{line}");
     }
@@ -6206,6 +6293,7 @@ pub fn empty_report(
         session_finalization_required: Some(false),
         schedule_diagnostics: None,
         bottlenecks: Vec::new(),
+        hybrid_lane: None,
     }
 }
 

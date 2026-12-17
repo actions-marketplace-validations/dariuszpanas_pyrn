@@ -311,7 +311,8 @@ fn detect_serial_unit_collapse(
     report: &RunReport,
     ctx: &RunBottleneckContext<'_>,
 ) -> Option<BottleneckHint> {
-    if report.total_collected == 0
+    if report.mode == "pytest"
+        || report.total_collected == 0
         || matches!(
             report.worker_limit_reason.as_str(),
             "all_cached" | "last_failed_none"
@@ -895,7 +896,8 @@ fn detect_high_tia_fanout(impact: &ImpactResult) -> Option<BottleneckHint> {
 }
 
 fn detect_high_startup_overhead(report: &RunReport) -> Option<BottleneckHint> {
-    if report.mode.starts_with("warm-daemon")
+    if report.mode == "pytest"
+        || report.mode.starts_with("warm-daemon")
         || report.wall_ms < 2000
         || (report.total_collected == 0
             && matches!(
@@ -1450,6 +1452,9 @@ pub fn print_human_summary(report: &RunReport, top_slow: usize, show_failures: u
         },
         report.worker_restarts,
     );
+    if let Some(ref hybrid) = report.hybrid_lane {
+        println!("Hybrid:   {}", hybrid.format_summary());
+    }
     if let Some(ref cov) = report.coverage_file {
         println!("Coverage: merged sysmon data -> {cov}");
     }
@@ -1655,7 +1660,10 @@ fn supported(python: (u32, u32), pytest: (u32, u32)) -> bool {
     python >= (3, 12) && pytest >= (8, 4)
 }
 
-fn check_versions(python: Option<&str>, pytest: Option<&str>) -> Result<(), UnsupportedRuntime> {
+pub(crate) fn check_versions(
+    python: Option<&str>,
+    pytest: Option<&str>,
+) -> Result<(), UnsupportedRuntime> {
     let py = python.and_then(crate::discovery::parse_major_minor_version_str);
     let pt = pytest.and_then(crate::discovery::parse_major_minor_version_str);
     if py.zip(pt).is_some_and(|(py, pt)| supported(py, pt)) {
