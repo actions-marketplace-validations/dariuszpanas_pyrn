@@ -25,6 +25,7 @@ use walkdir::WalkDir;
 
 mod class_startup;
 pub(crate) mod collection_hooks;
+mod django;
 mod grouping;
 mod scalar_bindings;
 mod stdlib_digest;
@@ -42,6 +43,18 @@ pub struct DiscoveredFile {
     pub estimated_tests: usize,
     pub line_count: usize,
     pub has_module_fixture: bool,
+    /// True when this file uses transactional Django DB semantics
+    /// (`@pytest.mark.django_db(transaction=True|reset_sequences=True)`,
+    /// `transactional_db`, `django_db_reset_sequences`, `live_server`,
+    /// `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`, etc.)
+    /// and must be scheduled after ordinary `django_db` units for `pytest-django` parity.
+    pub has_transactional_django_db: bool,
+    /// Scheduling hint (computed strictly when `has_transactional_django_db` is `true`): `true`
+    /// when this transactional file also statically appears to contain ordinary Django DB tests
+    /// or unresolved dynamic `request.getfixturevalue(...)` calls (Tier 1 `Mixed` ahead of
+    /// Tier 2 `PureTransactional`). Runtime `_items_need_unflushed_django_db` remains the sole
+    /// correctness boundary.
+    pub likely_mixed_django_db: bool,
     /// Enclosing pytest `Package` directories (`<dir>/__init__.py`) whose `scope="package"`
     /// fixtures (directly, transitively, or via fail-closed dynamic/autouse conftest definitions)
     /// are active for this test file. Files sharing any package root are scheduled as a
@@ -64,6 +77,7 @@ const UNAMBIGUOUS_DJANGO_DB_INDICATORS: &[&str] = &[
     "TransactionTestCase",
     "LiveServerTestCase",
     "StaticLiveServerTestCase",
+    "ChannelsLiveServerTestCase",
     "APITestCase",
     "APITransactionTestCase",
     "django.test.TestCase",
@@ -192,7 +206,9 @@ pub(crate) fn detect_django_project_on_disk(
     for cf_path in conftest_candidates {
         if cf_path.is_file()
             && let Some(text) = read_text_lossy(&cf_path)
-            && (file_mentions_django(&text) || text.contains("django_db"))
+            && (file_mentions_django(&text)
+                || text.contains("django_db")
+                || text.contains("transactional_db"))
         {
             return true;
         }
@@ -6104,6 +6120,11 @@ pub(crate) struct ConftestFixtureDef {
     /// True when imported via `pytest_plugins` (a global non-conftest plugin), which pytest
     /// attaches to `Session` rather than any enclosing `Package` collector node.
     from_session_plugin: bool,
+    /// True only on curated synthetic `pytest-django` built-in fixture summaries constructed in
+    /// `known_installed_pytest11_summary` (never on user `conftest.py`, `pytest_plugins`, or `-p`
+    /// plugin fixtures, even when they override built-in fixture names such as `db`).
+    #[serde(default)]
+    is_synthetic_django_builtin: bool,
     params: Vec<String>,
 }
 
@@ -6187,6 +6208,13 @@ struct EffectiveConftestModuleScope {
     module_names: BTreeSet<String>,
     package_names: BTreeSet<String>,
     class_names: BTreeSet<String>,
+    transactional_django_names: BTreeSet<String>,
+    live_server_names: BTreeSet<String>,
+    dynamic_getfixturevalue_names: BTreeSet<String>,
+    autouse_transactional_django_names: BTreeSet<String>,
+    autouse_live_server_names: BTreeSet<String>,
+    autouse_dynamic_getfixturevalue_names: BTreeSet<String>,
+    conftest_django_fixtures: Vec<django::ImportedFixtureInfo>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
@@ -7013,6 +7041,69 @@ fn parse_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
     Some((fn_name.to_owned(), params))
 }
 
+fn parse_fixture_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
+    let rest = sig
+        .trim_start()
+        .strip_prefix("async def ")
+        .or_else(|| sig.trim_start().strip_prefix("def "))?;
+    let (fn_name, after_ident) = parse_ident_and_optional_pep695(rest)?;
+    let after_open = after_ident.strip_prefix('(')?;
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut close_idx = None;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
+            continue;
+        }
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    let params_str = &after_open[..close_idx.unwrap_or(after_open.len())];
+    let mut params = Vec::new();
+    for raw_p in split_top_level_args(params_str) {
+        let trimmed = raw_p.trim();
+        if trimmed.is_empty() || trimmed == "/" || trimmed.starts_with('*') {
+            continue;
+        }
+        // In pytest (`getfuncargnames`), fixture parameters with default values do NOT request
+        // fixtures; skip any parameter carrying a top-level `=` default.
+        if split_top_level_assign_chain(trimmed).len() > 1 {
+            continue;
+        }
+        let no_annot = trimmed.split(':').next().unwrap_or("").trim();
+        if !no_annot.is_empty()
+            && no_annot != "self"
+            && no_annot != "cls"
+            && no_annot != "request"
+            && no_annot.chars().all(is_py_ident_char)
+        {
+            params.push(no_annot.to_owned());
+        }
+    }
+    Some((fn_name.to_owned(), params))
+}
+
 fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
     if !content.contains("fixture")
         && !content.contains("scope")
@@ -7022,13 +7113,14 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         return ConftestFixtureSummary::default();
     }
     let logical_lines = split_python_logical_lines(content);
-    parse_conftest_module_fixtures_from_lines(content, &logical_lines, &[])
+    parse_conftest_module_fixtures_from_lines(content, &logical_lines, &[], false)
 }
 
 fn parse_conftest_module_fixtures_from_lines(
     content: &str,
     logical_lines: &[(usize, String)],
     line_numbers: &[usize],
+    include_django_assigned_fixtures: bool,
 ) -> ConftestFixtureSummary {
     if !content.contains("fixture")
         && !content.contains("scope")
@@ -7070,7 +7162,7 @@ fn parse_conftest_module_fixtures_from_lines(
 
         if code.starts_with("def ") || code.starts_with("async def ") {
             if let Some(meta) = pending_fixture.take() {
-                if let Some((fn_name, params)) = parse_def_name_and_params(code) {
+                if let Some((fn_name, params)) = parse_fixture_def_name_and_params(code) {
                     let is_async = code.starts_with("async def ");
                     let is_dynamic_scope = meta.scope_is_dynamic || meta.loop_scope_is_dynamic;
                     let is_module_scope = matches!(meta.scope.as_deref(), Some("module"))
@@ -7108,6 +7200,7 @@ fn parse_conftest_module_fixtures_from_lines(
                         is_async,
                         autouse: meta.autouse,
                         from_session_plugin: false,
+                        is_synthetic_django_builtin: false,
                         params,
                     });
                     active_fixture_def = Some((indent, idx));
@@ -7188,6 +7281,37 @@ fn parse_conftest_module_fixtures_from_lines(
     let has_parsed_mod_or_pkg = defs.iter().any(|d| d.is_module_scope || d.is_package_scope);
     let has_parsed_pkg = defs.iter().any(|d| d.is_package_scope);
     let has_parsed_cls = defs.iter().any(|d| d.is_class_scope);
+    let should_extract_assigned_django = include_django_assigned_fixtures
+        || content.contains("transactional_db")
+        || content.contains("django_db");
+    if should_extract_assigned_django
+        && content.contains("fixture")
+        && content.contains('=')
+        && content.contains('(')
+    {
+        for assigned in django::extract_assigned_conftest_fixtures(content) {
+            if !defs
+                .iter()
+                .any(|d| d.binding_name == assigned.binding_name && d.name == assigned.name)
+            {
+                defs.push(ConftestFixtureDef {
+                    name: assigned.name,
+                    binding_name: assigned.binding_name,
+                    has_explicit_name: assigned.has_explicit_name,
+                    is_module_scope: assigned.is_module_scope,
+                    is_package_scope: assigned.is_package_scope,
+                    is_dynamic_scope: assigned.is_dynamic_scope,
+                    has_dynamic_getfixturevalue: assigned.has_dynamic_getfixturevalue,
+                    is_class_scope: assigned.is_class_scope,
+                    is_async: assigned.is_async,
+                    autouse: assigned.autouse,
+                    from_session_plugin: false,
+                    is_synthetic_django_builtin: false,
+                    params: assigned.params,
+                });
+            }
+        }
+    }
     let dynamic_module_scope = unmatched_scopes.has_module_or_dynamic
         || non_decorator_scopes.has_module_or_dynamic
         || (contains_module_or_package_fixture(content) && !has_parsed_mod_or_pkg);
@@ -7595,6 +7719,9 @@ struct SharedDiscoveryCache {
     fixture_depth_cache: RwLock<HashMap<(FixtureCacheKey, usize), CachedFixtureEntry>>,
     parsed_module_cache: RwLock<HashMap<PathBuf, Arc<CachedParsedModule>>>,
     class_module_cache: RwLock<HashMap<PathBuf, Arc<ParsedModuleClasses>>>,
+    django_class_cache:
+        RwLock<HashMap<PathBuf, Arc<HashMap<String, django::InheritedClassDjangoSummary>>>>,
+    include_django_assigned_fixtures: bool,
 }
 
 fn build_base_module_search_roots(root_canon: &Path, pythonpath: &[String]) -> Vec<PathBuf> {
@@ -7619,7 +7746,11 @@ fn build_base_module_search_roots(root_canon: &Path, pythonpath: &[String]) -> V
 }
 
 impl SharedDiscoveryCache {
-    fn new(root_canon: &Path, pythonpath: &[String]) -> Self {
+    fn new(
+        root_canon: &Path,
+        pythonpath: &[String],
+        include_django_assigned_fixtures: bool,
+    ) -> Self {
         Self {
             base_search_roots: build_base_module_search_roots(root_canon, pythonpath),
             probe_cache: RwLock::new(HashMap::new()),
@@ -7629,6 +7760,8 @@ impl SharedDiscoveryCache {
             fixture_depth_cache: RwLock::new(HashMap::new()),
             parsed_module_cache: RwLock::new(HashMap::new()),
             class_module_cache: RwLock::new(HashMap::new()),
+            django_class_cache: RwLock::new(HashMap::new()),
+            include_django_assigned_fixtures,
         }
     }
 
@@ -7770,8 +7903,12 @@ impl SharedDiscoveryCache {
         }
         let content = read_source()?;
         let (logical_lines, line_numbers) = grouping::module_lines(target_file, &content);
-        let base_fixtures =
-            parse_conftest_module_fixtures_from_lines(&content, &logical_lines, &line_numbers);
+        let base_fixtures = parse_conftest_module_fixtures_from_lines(
+            &content,
+            &logical_lines,
+            &line_numbers,
+            self.include_django_assigned_fixtures,
+        );
         let parsed = Arc::new(CachedParsedModule {
             content,
             logical_lines,
@@ -7804,6 +7941,28 @@ impl SharedDiscoveryCache {
         }
         parsed
     }
+
+    fn get_or_parse_django_class_summaries(
+        &self,
+        target_file: &Path,
+        canon_target: &Path,
+        python_functions: &[String],
+    ) -> Arc<HashMap<String, django::InheritedClassDjangoSummary>> {
+        if let Ok(guard) = self.django_class_cache.read()
+            && let Some(hit) = guard.get(canon_target)
+        {
+            return Arc::clone(hit);
+        }
+        let parsed = Arc::new(
+            read_text_lossy(target_file)
+                .map(|c| django::extract_module_class_django_summaries(&c, python_functions))
+                .unwrap_or_default(),
+        );
+        if let Ok(mut guard) = self.django_class_cache.write() {
+            guard.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+        }
+        parsed
+    }
 }
 
 struct FixtureScanCtx<'a> {
@@ -7819,6 +7978,7 @@ struct FixtureScanCtx<'a> {
     /// `false` during per-test-file `resolve_test_file_direct_fixture_imports`, which only reads
     /// fixture `defs`, dynamic scope flags, and `unresolved_imported_names` (#215).
     track_conftest_registration: bool,
+    include_django_assigned_fixtures: bool,
 }
 
 impl FixtureScanCtx<'_> {
@@ -19905,8 +20065,12 @@ fn parse_module_fixtures_recursive_inner(
             );
         };
         let (logical_lines, line_numbers) = grouping::module_lines(file_path, &content);
-        let mut s =
-            parse_conftest_module_fixtures_from_lines(&content, &logical_lines, &line_numbers);
+        let mut s = parse_conftest_module_fixtures_from_lines(
+            &content,
+            &logical_lines,
+            &line_numbers,
+            ctx.include_django_assigned_fixtures,
+        );
         scan_module_level_fixture_bindings(
             root_canon,
             file_path,
@@ -20414,6 +20578,15 @@ fn extract_test_requested_fixtures(
     out
 }
 
+#[derive(Default)]
+struct DirectFixtureImports {
+    uses_module_fixture: bool,
+    uses_package_fixture: bool,
+    uses_class_fixture: bool,
+    local_pkg_roots: BTreeSet<String>,
+    imported_fixtures: Vec<django::ImportedFixtureInfo>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_test_file_direct_fixture_imports(
     root_canon: &Path,
@@ -20423,9 +20596,9 @@ fn resolve_test_file_direct_fixture_imports(
     requested: &BTreeSet<String>,
     conftest_scope: Option<&EffectiveConftestModuleScope>,
     asyncio_stateful_loop_scope: bool,
+    collect_django_fixtures: bool,
     shared_cache: Option<&SharedDiscoveryCache>,
-) -> (bool, bool, bool, BTreeSet<String>) {
-    // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture, local_pkg_roots)`.
+) -> DirectFixtureImports {
     // Always inspect `from ... import ...` even when `requested` is empty so imported
     // `autouse=True` fixtures, `setup_module`/`teardown_module` imports, `pytest_plugins`,
     // and renamed `@pytest.fixture(name=...)` bindings are detected, and seed locally
@@ -20456,11 +20629,17 @@ fn resolve_test_file_direct_fixture_imports(
         && !has_dynamic_indicator
         && !(has_local_fixture && has_conftest_unresolved)
     {
-        return (false, false, false, BTreeSet::new());
+        return DirectFixtureImports::default();
     }
 
     let logical_lines = split_python_logical_lines(content);
-    let mut summary = parse_conftest_module_fixtures_from_lines(content, &logical_lines, &[]);
+    let mut summary = parse_conftest_module_fixtures_from_lines(
+        content,
+        &logical_lines,
+        &[],
+        collect_django_fixtures,
+    );
+    let local_def_count = summary.defs.len();
     let mut active_stack = HashSet::new();
     let mut memo = LocalFixtureMemo::new();
     let mut ctx = FixtureScanCtx {
@@ -20470,6 +20649,7 @@ fn resolve_test_file_direct_fixture_imports(
         recorder: None,
         now_ns: 0,
         track_conftest_registration: false,
+        include_django_assigned_fixtures: collect_django_fixtures,
     };
     let mut outcome = FixtureScanOutcome::default();
     scan_module_level_fixture_bindings(
@@ -20650,7 +20830,27 @@ fn resolve_test_file_direct_fixture_imports(
         || autouse_cls
         || requested.iter().any(|r| class_names.contains(r));
 
-    (uses_mod || uses_pkg, uses_pkg, uses_cls, local_pkg_roots)
+    let imported_fixtures: Vec<django::ImportedFixtureInfo> = if collect_django_fixtures {
+        summary.defs[local_def_count..]
+            .iter()
+            .map(|d| django::ImportedFixtureInfo {
+                name: d.name.clone(),
+                autouse: d.autouse,
+                params: d.params.clone(),
+                has_dynamic_getfixturevalue: d.has_dynamic_getfixturevalue,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    DirectFixtureImports {
+        uses_module_fixture: uses_mod || uses_pkg,
+        uses_package_fixture: uses_pkg,
+        uses_class_fixture: uses_cls,
+        local_pkg_roots,
+        imported_fixtures,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -20668,6 +20868,7 @@ struct ParsedModuleClasses {
     from_imports: HashMap<String, (usize, String, String)>,
     wildcard_imports: Vec<(usize, String)>,
     module_imports: HashMap<String, String>,
+    class_aliases: HashMap<String, String>,
 }
 
 fn is_stdlib_stateless_base(module: &str, attr: &str) -> bool {
@@ -20893,6 +21094,15 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
                     saw_import = true;
                     for (alias, mod_name) in parse_import_stmt_aliases(part) {
                         parsed.module_imports.insert(alias, mod_name);
+                    }
+                    continue;
+                }
+                if let Some((lhs, rhs)) = find_top_level_assign(part) {
+                    let rhs_clean = strip_balanced_outer_parens(rhs).trim();
+                    if is_simple_dotted_ident(rhs_clean) && rhs_clean != lhs {
+                        parsed
+                            .class_aliases
+                            .insert(lhs.to_owned(), rhs_clean.to_owned());
                     }
                 }
             }
@@ -21376,6 +21586,328 @@ fn file_has_inherited_stateful_class(
     false
 }
 
+fn is_transactional_django_base_name(name: &str) -> bool {
+    django::TRANSACTIONAL_TESTCASE_BASES.contains(&name)
+}
+
+type LocalDjangoClassSummaryCache =
+    HashMap<PathBuf, Arc<HashMap<String, django::InheritedClassDjangoSummary>>>;
+
+fn load_django_class_summaries(
+    target_file: &Path,
+    canon_target: &Path,
+    python_functions: &[String],
+    summary_cache: &mut LocalDjangoClassSummaryCache,
+    shared_cache: Option<&SharedDiscoveryCache>,
+) -> Arc<HashMap<String, django::InheritedClassDjangoSummary>> {
+    if let Some(local) = summary_cache.get(canon_target) {
+        return Arc::clone(local);
+    }
+    let parsed = if let Some(shared) = shared_cache {
+        shared.get_or_parse_django_class_summaries(target_file, canon_target, python_functions)
+    } else {
+        Arc::new(
+            read_text_lossy(target_file)
+                .map(|c| django::extract_module_class_django_summaries(&c, python_functions))
+                .unwrap_or_default(),
+        )
+    };
+    summary_cache.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+    parsed
+}
+
+struct InheritedDjangoWalkState<'a> {
+    root_canon: &'a Path,
+    origin_file_canon: &'a Path,
+    source_roots: &'a [String],
+    python_functions: &'a [String],
+    module_cache: HashMap<PathBuf, Arc<ParsedModuleClasses>>,
+    summary_cache: LocalDjangoClassSummaryCache,
+    shared_cache: Option<&'a SharedDiscoveryCache>,
+    visited_classes: HashSet<(PathBuf, String)>,
+    active_aliases: HashSet<(PathBuf, String)>,
+    facts: django::InheritedClassDjangoSummary,
+}
+
+impl InheritedDjangoWalkState<'_> {
+    fn is_saturated(&self) -> bool {
+        self.facts.has_direct_tx && self.facts.has_ordinary_testcase && self.facts.has_ordinary_db
+    }
+
+    fn collect_base_expr(&mut self, current_file: &Path, base_expr: &str, depth: usize) {
+        if self.is_saturated() || depth >= 12 {
+            return;
+        }
+        let expr = base_expr.trim();
+        if expr.is_empty() || expr == "object" || expr.starts_with("__metaclass__:") {
+            return;
+        }
+
+        let canon_file = canonicalize_with_cache(current_file, self.shared_cache);
+        let mod_info = load_parsed_module_classes(
+            current_file,
+            &canon_file,
+            &mut self.module_cache,
+            self.shared_cache,
+        );
+
+        // Case 1: Dotted base expression (`tests.base.DatabaseCase`, `tb.DatabaseCase`,
+        // `django.test.TransactionTestCase`, etc.).
+        if let Some((prefix, cls_attr)) = expr.rsplit_once('.') {
+            if is_transactional_django_base_name(cls_attr) {
+                self.facts.has_direct_tx = true;
+                return;
+            }
+            if let Some(resolved_mod) = mod_info.module_imports.get(prefix) {
+                if is_stdlib_stateless_base(resolved_mod, cls_attr) {
+                    return;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    0,
+                    resolved_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    self.collect_named_class_in_file(&target, cls_attr, depth + 1);
+                }
+                return;
+            }
+            if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(prefix) {
+                let full_mod = if from_mod.is_empty() {
+                    orig_sym.clone()
+                } else {
+                    format!("{from_mod}.{orig_sym}")
+                };
+                if *dots == 0 && is_stdlib_stateless_base(&full_mod, cls_attr) {
+                    return;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    *dots,
+                    &full_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    self.collect_named_class_in_file(&target, cls_attr, depth + 1);
+                }
+                return;
+            }
+            if let Some(top) = prefix.split('.').next()
+                && let Some(mapped_top) = mod_info.module_imports.get(top)
+            {
+                let tail = &prefix[top.len()..];
+                let full_mod = format!("{mapped_top}{tail}");
+                if is_stdlib_stateless_base(&full_mod, cls_attr) {
+                    return;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    0,
+                    &full_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    self.collect_named_class_in_file(&target, cls_attr, depth + 1);
+                }
+            }
+            return;
+        }
+
+        // Case 2: Bare identifier base class (`DatabaseCase`, `TransactionTestCase`, etc.).
+        if is_transactional_django_base_name(expr) {
+            self.facts.has_direct_tx = true;
+            return;
+        }
+        if let Some(local_cls) = mod_info.classes.get(expr).cloned() {
+            self.collect_parsed_class(current_file, &canon_file, &local_cls, depth + 1);
+            return;
+        }
+        if let Some(target_expr) = mod_info.class_aliases.get(expr).cloned() {
+            let key = (canon_file.clone(), expr.to_owned());
+            if self.active_aliases.insert(key.clone()) {
+                self.collect_base_expr(&canon_file, &target_expr, depth + 1);
+                self.active_aliases.remove(&key);
+            }
+            return;
+        }
+        if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(expr).cloned() {
+            if is_transactional_django_base_name(&orig_sym) {
+                self.facts.has_direct_tx = true;
+                return;
+            }
+            if dots == 0 && is_stdlib_stateless_base(&from_mod, &orig_sym) {
+                return;
+            }
+            if let Some(target) = resolve_module_file_with_cache(
+                self.root_canon,
+                current_file,
+                dots,
+                &from_mod,
+                self.source_roots,
+                self.shared_cache,
+                None,
+            ) {
+                self.collect_named_class_in_file(&target, &orig_sym, depth + 1);
+            }
+            return;
+        }
+        if !mod_info.wildcard_imports.is_empty() {
+            let wildcards = mod_info.wildcard_imports.clone();
+            for (dots, from_mod) in wildcards {
+                if self.is_saturated() {
+                    return;
+                }
+                if dots == 0 && is_stdlib_stateless_base(&from_mod, expr) {
+                    continue;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    dots,
+                    &from_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    let canon_target = canonicalize_with_cache(&target, self.shared_cache);
+                    let target_info = load_parsed_module_classes(
+                        &target,
+                        &canon_target,
+                        &mut self.module_cache,
+                        self.shared_cache,
+                    );
+                    if target_info.classes.contains_key(expr)
+                        || target_info.class_aliases.contains_key(expr)
+                        || target_info.from_imports.contains_key(expr)
+                        || !target_info.wildcard_imports.is_empty()
+                    {
+                        self.collect_named_class_in_file(&target, expr, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_named_class_in_file(&mut self, target_file: &Path, class_name: &str, depth: usize) {
+        if self.is_saturated() || depth >= 12 {
+            return;
+        }
+        let canon_target = canonicalize_with_cache(target_file, self.shared_cache);
+        let target_info = load_parsed_module_classes(
+            target_file,
+            &canon_target,
+            &mut self.module_cache,
+            self.shared_cache,
+        );
+
+        if let Some(cls) = target_info.classes.get(class_name).cloned() {
+            self.collect_parsed_class(target_file, &canon_target, &cls, depth);
+            return;
+        }
+
+        if target_info.class_aliases.contains_key(class_name)
+            || target_info.from_imports.contains_key(class_name)
+            || !target_info.wildcard_imports.is_empty()
+        {
+            self.collect_base_expr(&canon_target, class_name, depth + 1);
+        }
+    }
+
+    fn collect_parsed_class(
+        &mut self,
+        target_file: &Path,
+        file_canon: &Path,
+        cls: &ParsedClassDef,
+        depth: usize,
+    ) {
+        if self.is_saturated() || depth >= 12 {
+            return;
+        }
+        let key = (file_canon.to_path_buf(), cls.name.clone());
+        if !self.visited_classes.insert(key) {
+            return;
+        }
+        // Only merge Ruff-AST class summaries for ancestors defined in OTHER modules; classes
+        // defined in the test file itself are already inspected directly by
+        // `TransactionalDjangoFinder`.
+        if file_canon != self.origin_file_canon {
+            let summaries = load_django_class_summaries(
+                target_file,
+                file_canon,
+                self.python_functions,
+                &mut self.summary_cache,
+                self.shared_cache,
+            );
+            if let Some(summary) = summaries.get(&cls.name) {
+                self.facts.merge(summary);
+                if self.is_saturated() {
+                    return;
+                }
+            }
+        }
+        for base in &cls.bases {
+            if self.is_saturated() {
+                return;
+            }
+            self.collect_base_expr(file_canon, base, depth + 1);
+        }
+    }
+}
+
+fn collect_inherited_class_django_facts(
+    root_canon: &Path,
+    abs_path: &Path,
+    content: &str,
+    source_roots: &[String],
+    python_functions: &[String],
+    shared_cache: Option<&SharedDiscoveryCache>,
+) -> django::InheritedClassDjangoSummary {
+    if !content.contains("class ") {
+        return django::InheritedClassDjangoSummary::default();
+    }
+    let parsed = Arc::new(parse_module_classes(content, python_functions));
+    if !parsed.classes.values().any(|c| !c.bases.is_empty()) {
+        return django::InheritedClassDjangoSummary::default();
+    }
+    let canon_file = canonicalize_with_cache(abs_path, shared_cache);
+    let mut module_cache = HashMap::new();
+    module_cache.insert(canon_file.clone(), Arc::clone(&parsed));
+
+    let mut state = InheritedDjangoWalkState {
+        root_canon,
+        origin_file_canon: &canon_file,
+        source_roots,
+        python_functions,
+        module_cache,
+        summary_cache: HashMap::new(),
+        shared_cache,
+        visited_classes: HashSet::new(),
+        active_aliases: HashSet::new(),
+        facts: django::InheritedClassDjangoSummary::default(),
+    };
+
+    for cls in parsed.classes.values() {
+        if cls.bases.is_empty() {
+            continue;
+        }
+        state.collect_parsed_class(abs_path, &canon_file, cls, 0);
+        if state.facts.has_direct_tx
+            && state.facts.has_ordinary_testcase
+            && state.facts.has_ordinary_db
+        {
+            break;
+        }
+    }
+    state.facts
+}
+
 fn is_site_packages_plugin_path(path: &Path) -> bool {
     path.components().any(|comp| {
         comp.as_os_str().to_str().is_some_and(|seg| {
@@ -21423,6 +21955,7 @@ fn make_plugin_fixture_with_deps(
         is_async: false,
         autouse,
         from_session_plugin: true,
+        is_synthetic_django_builtin: false,
         params: deps.iter().map(|&d| d.to_owned()).collect(),
     }
 }
@@ -21736,9 +22269,10 @@ fn known_installed_pytest11_summary(
                 ),
             ];
             for &(name, autouse, deps) in specs {
-                s.defs.push(make_plugin_fixture_with_deps(
-                    name, false, false, false, autouse, deps,
-                ));
+                let mut def =
+                    make_plugin_fixture_with_deps(name, false, false, false, autouse, deps);
+                def.is_synthetic_django_builtin = true;
+                s.defs.push(def);
             }
             Some(s)
         }
@@ -22007,7 +22541,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
     let mut check_inventory_scope = false;
     let mut combined = ConftestFixtureSummary::default();
     let shared_plugin_cache =
-        use_shared_cache.then(|| SharedDiscoveryCache::new(root_canon, pythonpath));
+        use_shared_cache.then(|| SharedDiscoveryCache::new(root_canon, pythonpath, true));
     let resolved_search_roots = match shared_plugin_cache.as_ref() {
         Some(sc) => sc.base_search_roots.clone(),
         None => build_base_module_search_roots(root_canon, pythonpath),
@@ -22085,8 +22619,8 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     // different ancestor stacks. Reuse its syntax and probes,
                     // but never borrow another plugin's recording: each
                     // persisted summary needs its own complete proof.
-                    let scan =
-                        use_shared_cache.then(|| SharedDiscoveryCache::new(root_canon, pythonpath));
+                    let scan = use_shared_cache
+                        .then(|| SharedDiscoveryCache::new(root_canon, pythonpath, true));
                     let mut ctx = FixtureScanCtx {
                         shared: scan.as_ref(),
                         package_config: None,
@@ -22094,6 +22628,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                         recorder: Some(&mut rec),
                         now_ns,
                         track_conftest_registration: true,
+                        include_django_assigned_fixtures: true,
                     };
                     let (computed, _) = parse_module_fixtures_recursive_inner(
                         root_canon,
@@ -22141,6 +22676,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     recorder: None,
                     now_ns: 0,
                     track_conftest_registration: true,
+                    include_django_assigned_fixtures: true,
                 };
                 parse_module_fixtures_recursive_inner(
                     root_canon,
@@ -24781,6 +25317,7 @@ fn resolve_effective_conftest_module_scope<'a>(
     cfg: &PyrnConfig,
     root_plugin_summary: &ConftestFixtureSummary,
     asyncio_stateful_loop_scope: bool,
+    project_uses_django: bool,
     shared_cache: Option<&SharedDiscoveryCache>,
     file_summary_cache: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     dir_effective_cache: &'a mut HashMap<PathBuf, EffectiveConftestModuleScope>,
@@ -24836,6 +25373,7 @@ fn resolve_effective_conftest_module_scope<'a>(
                         recorder: None,
                         now_ns: 0,
                         track_conftest_registration: true,
+                        include_django_assigned_fixtures: project_uses_django,
                     };
                     let (summary, _) = parse_module_fixtures_recursive_inner(
                         root_canon,
@@ -24922,11 +25460,34 @@ fn resolve_effective_conftest_module_scope<'a>(
             }
         }
 
+        let scan_django_conftest = project_uses_django
+            || all_defs.iter().any(|d| {
+                !d.is_synthetic_django_builtin
+                    && d.params
+                        .iter()
+                        .any(|p| django::UNAMBIGUOUS_TRANSACTIONAL_FIXTURES.contains(&p.as_str()))
+            });
         let async_fixtures_share_loop =
             asyncio_stateful_loop_scope || has_pytest_asyncio_plugin || has_anyio_plugin;
         let mut module_names: BTreeSet<String> = BTreeSet::new();
         let mut package_names: BTreeSet<String> = BTreeSet::new();
         let mut class_names: BTreeSet<String> = BTreeSet::new();
+        let mut transactional_django_names: BTreeSet<String> = if scan_django_conftest {
+            django::UNAMBIGUOUS_TRANSACTIONAL_FIXTURES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut live_server_names: BTreeSet<String> = if scan_django_conftest {
+            [django::CONTEXTUAL_TRANSACTIONAL_FIXTURE.to_owned()]
+                .into_iter()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut dynamic_getfixturevalue_names: BTreeSet<String> = BTreeSet::new();
         for d in &all_defs {
             if d.is_module_scope || d.is_package_scope || (d.is_async && async_fixtures_share_loop)
             {
@@ -24937,6 +25498,12 @@ fn resolve_effective_conftest_module_scope<'a>(
             }
             if d.is_class_scope {
                 class_names.insert(d.name.clone());
+            }
+            if scan_django_conftest
+                && !d.is_synthetic_django_builtin
+                && d.has_dynamic_getfixturevalue
+            {
+                dynamic_getfixturevalue_names.insert(d.name.clone());
             }
         }
 
@@ -24959,6 +25526,33 @@ fn resolve_effective_conftest_module_scope<'a>(
                     && class_names.insert(d.name.clone())
                 {
                     changed = true;
+                }
+                // Exclude only curated synthetic `pytest-django` built-ins (identified by
+                // provenance, never by fixture name) so `live_server` remains Django-context-gated
+                // and synthetic `_django_db_helper` / `_django_db_marker` never poison ordinary
+                // Django tests, while user `conftest.py`, `pytest_plugins`, and `-p` fixtures
+                // (including user overrides of `db`) propagate transactional and dynamic
+                // `getfixturevalue` dependencies cleanly.
+                if scan_django_conftest && !d.is_synthetic_django_builtin {
+                    if d.params
+                        .iter()
+                        .any(|p| transactional_django_names.contains(p))
+                        && transactional_django_names.insert(d.name.clone())
+                    {
+                        changed = true;
+                    }
+                    if d.params.iter().any(|p| live_server_names.contains(p))
+                        && live_server_names.insert(d.name.clone())
+                    {
+                        changed = true;
+                    }
+                    if d.params
+                        .iter()
+                        .any(|p| dynamic_getfixturevalue_names.contains(p))
+                        && dynamic_getfixturevalue_names.insert(d.name.clone())
+                    {
+                        changed = true;
+                    }
                 }
                 if d.params
                     .iter()
@@ -25020,6 +25614,58 @@ fn resolve_effective_conftest_module_scope<'a>(
             || all_defs
                 .iter()
                 .any(|d| d.autouse && class_names.contains(&d.name));
+        let (
+            autouse_transactional_django_names,
+            autouse_live_server_names,
+            autouse_dynamic_getfixturevalue_names,
+            conftest_django_fixtures,
+        ) = if scan_django_conftest {
+            let autouse_tx = all_defs
+                .iter()
+                .filter(|d| {
+                    d.autouse
+                        && !d.is_synthetic_django_builtin
+                        && transactional_django_names.contains(&d.name)
+                })
+                .map(|d| d.name.clone())
+                .collect();
+            let autouse_ls = all_defs
+                .iter()
+                .filter(|d| {
+                    d.autouse
+                        && !d.is_synthetic_django_builtin
+                        && live_server_names.contains(&d.name)
+                })
+                .map(|d| d.name.clone())
+                .collect();
+            let autouse_dyn = all_defs
+                .iter()
+                .filter(|d| {
+                    d.autouse
+                        && !d.is_synthetic_django_builtin
+                        && dynamic_getfixturevalue_names.contains(&d.name)
+                })
+                .map(|d| d.name.clone())
+                .collect();
+            let dj_fixtures = all_defs
+                .iter()
+                .filter(|d| !d.is_synthetic_django_builtin)
+                .map(|d| django::ImportedFixtureInfo {
+                    name: d.name.clone(),
+                    autouse: d.autouse,
+                    params: d.params.clone(),
+                    has_dynamic_getfixturevalue: d.has_dynamic_getfixturevalue,
+                })
+                .collect();
+            (autouse_tx, autouse_ls, autouse_dyn, dj_fixtures)
+        } else {
+            (
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                Vec::new(),
+            )
+        };
 
         dir_effective_cache.insert(
             file_dir.to_path_buf(),
@@ -25027,6 +25673,13 @@ fn resolve_effective_conftest_module_scope<'a>(
                 module_names,
                 package_names,
                 class_names,
+                transactional_django_names,
+                live_server_names,
+                dynamic_getfixturevalue_names,
+                autouse_transactional_django_names,
+                autouse_live_server_names,
+                autouse_dynamic_getfixturevalue_names,
+                conftest_django_fixtures,
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
@@ -25788,8 +26441,8 @@ fn discover_test_files_inner(
     let project_uses_django =
         detect_django_project_on_disk(&root_canon, env.env_map, &effective.active_plugins, cfg);
 
-    let shared_discovery_cache =
-        use_shared_cache.then(|| SharedDiscoveryCache::new(&root_canon, &search_pythonpath));
+    let shared_discovery_cache = use_shared_cache
+        .then(|| SharedDiscoveryCache::new(&root_canon, &search_pythonpath, project_uses_django));
     let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
     let initializer_lifecycles =
         crate::fixture_lifecycle::FixtureLifecycles::scan_package_initializers(
@@ -25812,6 +26465,7 @@ fn discover_test_files_inner(
             cfg,
             &cli_plugin_summary,
             effective.asyncio_stateful_loop_scope,
+            project_uses_django,
             shared_discovery_cache.as_ref(),
             &mut conftest_summary_cache,
             &mut conftest_effective_cache,
@@ -25897,7 +26551,17 @@ fn discover_test_files_inner(
             false
         });
 
-        let (direct_mod, direct_pkg, direct_cls, local_pkg_roots) = if is_py {
+        let has_file_db_indicator = is_py && has_django_db_indicator(&content, project_uses_django);
+        let has_conftest_django_tx = conftest_scope.is_some_and(|s| {
+            !s.autouse_transactional_django_names.is_empty()
+                || s.transactional_django_names.len()
+                    > django::UNAMBIGUOUS_TRANSACTIONAL_FIXTURES.len()
+        });
+        let django_context =
+            project_uses_django || file_mentions_django(&content) || has_file_db_indicator;
+        let run_django_scan = is_py && (django_context || has_conftest_django_tx);
+
+        let direct_imports = if is_py {
             resolve_test_file_direct_fixture_imports(
                 &root_canon,
                 abs_path,
@@ -25906,11 +26570,16 @@ fn discover_test_files_inner(
                 requested_fixtures,
                 conftest_scope,
                 effective.asyncio_stateful_loop_scope,
+                run_django_scan,
                 shared_discovery_cache.as_ref(),
             )
         } else {
-            (false, false, false, BTreeSet::new())
+            DirectFixtureImports::default()
         };
+        let direct_mod = direct_imports.uses_module_fixture;
+        let direct_pkg = direct_imports.uses_package_fixture;
+        let direct_cls = direct_imports.uses_class_fixture;
+        let local_pkg_roots = direct_imports.local_pkg_roots;
 
         let mut file_hints = if is_py {
             detect_file_hints(&content)
@@ -26032,7 +26701,52 @@ fn discover_test_files_inner(
                             || ancestor_conftest_uses_serial_pytestmark(&root_canon, parent_dir, m))
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
-        let has_db = is_py && has_django_db_indicator(&content, project_uses_django);
+        let django_classification = if !run_django_scan {
+            django::DjangoDbClassification::default()
+        } else {
+            let mut conftest_tx_names = BTreeSet::new();
+            let mut conftest_autouse_names = BTreeSet::new();
+            if let Some(scope) = conftest_scope {
+                conftest_tx_names.extend(scope.transactional_django_names.iter().cloned());
+                conftest_autouse_names
+                    .extend(scope.autouse_transactional_django_names.iter().cloned());
+                if django_context {
+                    conftest_tx_names.extend(scope.live_server_names.iter().cloned());
+                    conftest_autouse_names.extend(scope.autouse_live_server_names.iter().cloned());
+                    conftest_tx_names.extend(scope.dynamic_getfixturevalue_names.iter().cloned());
+                    conftest_autouse_names
+                        .extend(scope.autouse_dynamic_getfixturevalue_names.iter().cloned());
+                }
+            }
+            let inherited_class_facts = collect_inherited_class_django_facts(
+                &root_canon,
+                abs_path,
+                &content,
+                &search_pythonpath,
+                &cfg.python_functions,
+                shared_discovery_cache.as_ref(),
+            );
+            let conftest_ctx = django::ConftestTransactionalContext {
+                transactional_names: &conftest_tx_names,
+                autouse_names: &conftest_autouse_names,
+                conftest_fixtures: conftest_scope
+                    .map(|s| s.conftest_django_fixtures.as_slice())
+                    .unwrap_or(&[]),
+                imported_fixtures: &direct_imports.imported_fixtures,
+                inherited_classes: (!inherited_class_facts.is_empty())
+                    .then_some(&inherited_class_facts),
+            };
+            django::classify_django_db_with_context(
+                &content,
+                django_context,
+                &cfg.python_functions,
+                &effective.usefixtures,
+                &conftest_ctx,
+            )
+        };
+        let has_transactional_django_db = django_classification.has_transactional;
+        let likely_mixed_django_db = django_classification.likely_mixed;
+        let has_db = has_file_db_indicator || has_transactional_django_db;
 
         let lane = if has_serial {
             ResourceLane::SerialExternal
@@ -26075,6 +26789,8 @@ fn discover_test_files_inner(
                 estimated_tests,
                 line_count,
                 has_module_fixture,
+                has_transactional_django_db,
+                likely_mixed_django_db,
                 package_fixture_roots,
                 speculative_custom_file: speculative_custom_files
                     .contains(&normalize_rel_path(rel_path)),
@@ -30457,6 +31173,7 @@ mod tests {
                 is_async: false,
                 autouse: true,
                 from_session_plugin: true,
+                is_synthetic_django_builtin: true,
                 params: vec!["request".to_owned()],
             }],
             dynamic_module_scope: true,

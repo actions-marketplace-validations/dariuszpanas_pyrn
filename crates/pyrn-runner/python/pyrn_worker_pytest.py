@@ -1331,6 +1331,328 @@ def _class_group_safe_to_split(grp: list[Any]) -> bool:
     return True
 
 
+_UNAMBIGUOUS_TRANSACTIONAL_DJANGO_FIXTURES = frozenset({
+    "transactional_db",
+    "django_db_reset_sequences",
+})
+_UNAMBIGUOUS_ORDINARY_DJANGO_DB_FIXTURES = frozenset({
+    "django_db_serialized_rollback",
+    "django_db_setup",
+    "admin_client",
+    "admin_user",
+    "django_user_model",
+    "django_username_field",
+})
+_PYTEST_DJANGO_INTERNAL_BLOCKER_CONSUMERS = frozenset({
+    "_django_setup_unittest",
+    "_django_db_helper",
+})
+_SAFE_REQUEST_ATTRS = frozenset({
+    "param",
+    "param_index",
+    "fixturename",
+    "scope",
+    "cls",
+    "module",
+    "function",
+    "fspath",
+    "path",
+    "keywords",
+    "config",
+    "node",
+})
+_SINGLE_LOAD_REQUEST_OPS = frozenset({
+    "LOAD_FAST",
+    "LOAD_FAST_BORROW",
+    "LOAD_FAST_CHECK",
+})
+_PAIR_LOAD_REQUEST_OPS = frozenset({
+    "LOAD_FAST_LOAD_FAST",
+    "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
+    "STORE_FAST_LOAD_FAST",
+})
+_OPAQUE_REQUEST_NAMES = frozenset({
+    "getfixturevalue",
+    "_get_active_fixturedef",
+    "eval",
+    "exec",
+    "_getframe",
+})
+_INTERNAL_DYNAMIC_REQUEST_PREFIXES = (
+    "_pytest.",
+    "pytest_django.",
+    "pyrn_worker",
+)
+_FUNC_DYNAMIC_REQUEST_CACHE: dict[CodeType, bool] = {}
+
+
+def _func_is_internal_fixture(func: Any) -> bool:
+    mod = getattr(func, "__module__", None)
+    if not isinstance(mod, str) or not mod:
+        return False
+    return mod in ("_pytest", "pytest_django") or mod.startswith(
+        _INTERNAL_DYNAMIC_REQUEST_PREFIXES
+    )
+
+
+def _code_may_call_getfixturevalue(code: CodeType) -> bool:
+    """Deterministically check whether `code` may call `request.getfixturevalue(...)`.
+
+    Returns `False` only when `request` is provably limited to direct reads of
+    benign metadata attributes (`_SAFE_REQUEST_ATTRS`), so benign fixtures like
+    `request.param` or `request.node` do not trigger false recycles while any
+    direct, aliased, helper-delegated, wrapper-forwarded, or closure-captured
+    use of `request` conservatively returns `True`.
+    """
+    cached = _FUNC_DYNAMIC_REQUEST_CACHE.get(code)
+    if cached is not None:
+        return cached
+
+    def _compute(root_code: CodeType) -> bool:
+        import dis
+
+        stack: list[CodeType] = [root_code]
+        while stack:
+            cur = stack.pop()
+            if _OPAQUE_REQUEST_NAMES.intersection(cur.co_names):
+                return True
+            for const in cur.co_consts:
+                if type(const) is CodeType:
+                    stack.append(const)
+
+        if "request" in root_code.co_cellvars or "request" in root_code.co_freevars:
+            return True
+
+        if "request" not in root_code.co_varnames:
+            return True
+
+        instrs = list(dis.get_instructions(root_code))
+        n = len(instrs)
+        for idx, ins in enumerate(instrs):
+            argval = ins.argval
+            if ins.opname == "LOAD_GLOBAL" and argval == "locals":
+                return True
+            touches_request = argval == "request" or (
+                isinstance(argval, tuple) and "request" in argval
+            )
+            if not touches_request:
+                continue
+            next_ins = instrs[idx + 1] if idx + 1 < n else None
+            safe_next_attr = (
+                next_ins is not None
+                and not next_ins.is_jump_target
+                and next_ins.opname == "LOAD_ATTR"
+                and next_ins.argval in _SAFE_REQUEST_ATTRS
+            )
+            if (
+                ins.opname in _SINGLE_LOAD_REQUEST_OPS
+                and argval == "request"
+                and safe_next_attr
+            ):
+                continue
+            if (
+                ins.opname in _PAIR_LOAD_REQUEST_OPS
+                and isinstance(argval, tuple)
+                and len(argval) == 2
+                and argval[0] != "request"
+                and argval[1] == "request"
+                and safe_next_attr
+            ):
+                continue
+            return True
+        return False
+
+    result = _compute(code)
+    if len(_FUNC_DYNAMIC_REQUEST_CACHE) >= 4096:
+        _FUNC_DYNAMIC_REQUEST_CACHE.clear()
+    _FUNC_DYNAMIC_REQUEST_CACHE[code] = result
+    return result
+
+
+def _func_may_call_getfixturevalue(func: Any) -> bool:
+    """Walk every `__wrapped__` layer and fail closed on uninspectable callables."""
+    if func is None:
+        return False
+    seen: set[int] = set()
+    cur: Any = func
+    for _ in range(32):
+        if cur is None or id(cur) in seen:
+            return True
+        seen.add(id(cur))
+        code = getattr(cur, "__code__", None)
+        if type(code) is not CodeType:
+            return True
+        if _code_may_call_getfixturevalue(code):
+            return True
+        next_wrapped = getattr(cur, "__wrapped__", None)
+        if next_wrapped is None:
+            return False
+        cur = next_wrapped
+    return True
+
+
+def _item_may_dynamically_request_django_db(item: Any) -> bool:
+    """Return True if `item` or an active non-internal fixture may dynamically request fixtures."""
+    fi = getattr(item, "_fixtureinfo", None)
+    if fi is None:
+        return False
+    item_argnames = getattr(fi, "argnames", ()) or ()
+    if "request" in item_argnames:
+        obj = getattr(item, "obj", None)
+        if obj is None or _func_may_call_getfixturevalue(obj):
+            return True
+    n2fd = getattr(fi, "name2fixturedefs", None)
+    if not isinstance(n2fd, dict):
+        return False
+    fnames = getattr(item, "fixturenames", ()) or ()
+    seen_fdefs: set[int] = set()
+    for fname in fnames:
+        fdefs = n2fd.get(fname)
+        if not fdefs:
+            continue
+        for fd in reversed(fdefs):
+            fd_id = id(fd)
+            fd_args = getattr(fd, "argnames", ()) or ()
+            if fd_id not in seen_fdefs:
+                seen_fdefs.add(fd_id)
+                if "request" in fd_args:
+                    func = getattr(fd, "func", None)
+                    if func is None or (
+                        not _func_is_internal_fixture(func)
+                        and _func_may_call_getfixturevalue(func)
+                    ):
+                        return True
+            if fname not in fd_args:
+                break
+    return False
+
+
+def _django_runtime_active() -> bool:
+    if "pytest_django" in sys.modules:
+        return True
+    conf_mod = sys.modules.get("django.conf")
+    settings_obj = getattr(conf_mod, "settings", None) if conf_mod is not None else None
+    return bool(settings_obj is not None and getattr(settings_obj, "configured", False))
+
+
+def _django_testcase_classes() -> tuple[type[Any] | None, type[Any] | None, type[Any] | None]:
+    mod = sys.modules.get("django.test.testcases") or sys.modules.get("django.test")
+    if mod is None:
+        return (None, None, None)
+    tc = getattr(mod, "TestCase", None)
+    tx = getattr(mod, "TransactionTestCase", None)
+    stc = getattr(mod, "SimpleTestCase", None)
+    return (
+        tc if isinstance(tc, type) else None,
+        tx if isinstance(tx, type) else None,
+        stc if isinstance(stc, type) else None,
+    )
+
+
+def _django_db_marker_is_transactional(marker: Any) -> bool:
+    """Match pytest-django's exact `django_db` marker signature.
+
+    `(transaction=False, reset_sequences=False, databases=None,
+      serialized_rollback=False, available_apps=None)`.
+    `serialized_rollback=True` alone is NOT transactional.
+    """
+    args = getattr(marker, "args", ()) or ()
+    kwargs = getattr(marker, "kwargs", None) or {}
+    if (len(args) >= 1 and bool(args[0])) or (len(args) >= 2 and bool(args[1])):
+        return True
+    return bool(kwargs.get("transaction")) or bool(kwargs.get("reset_sequences"))
+
+
+def _item_explicitly_uses_django_db_blocker(item: Any) -> bool:
+    """Return True if `item` or any non-internal fixture explicitly requests `django_db_blocker`."""
+    fi = getattr(item, "_fixtureinfo", None)
+    if fi is None:
+        return False
+    if "django_db_blocker" in getattr(fi, "argnames", ()):
+        return True
+    for marker in item.iter_markers("usefixtures"):
+        if "django_db_blocker" in (getattr(marker, "args", ()) or ()):
+            return True
+    n2fd = getattr(fi, "name2fixturedefs", None)
+    if isinstance(n2fd, dict):
+        for fname, fdefs in n2fd.items():
+            if fname in _PYTEST_DJANGO_INTERNAL_BLOCKER_CONSUMERS:
+                continue
+            for fd in fdefs or ():
+                if "django_db_blocker" in getattr(fd, "argnames", ()):
+                    return True
+    return False
+
+
+def _item_uses_transactional_django_db(item: Any) -> bool:
+    """Return True iff `item` uses transactional Django DB semantics (exact pytest-django rules)."""
+    cls = getattr(item, "cls", None)
+    if isinstance(cls, type):
+        tc_cls, tx_cls, _ = _django_testcase_classes()
+        if tx_cls is not None and issubclass(cls, tx_cls):
+            # In Django `TestCase` subclasses `TransactionTestCase` and uses transaction rollback,
+            # NOT table flush; pytest-django ignores `@pytest.mark.django_db(...)` on Django
+            # unittest subclasses.
+            return not (tc_cls is not None and issubclass(cls, tc_cls))
+
+    marker = item.get_closest_marker("django_db")
+    if marker is not None and _django_db_marker_is_transactional(marker):
+        return True
+
+    fnames = getattr(item, "fixturenames", ())
+    if fnames:
+        if (
+            "transactional_db" in fnames
+            or "django_db_reset_sequences" in fnames
+        ):
+            return True
+        if "live_server" in fnames and (marker is not None or _django_runtime_active()):
+            return True
+    return False
+
+
+def _item_needs_unflushed_django_db(item: Any, *, allow_ambiguous_db: bool = True) -> bool:
+    """Return True iff `item` is non-transactional and relies on an unflushed Django DB."""
+    if _item_uses_transactional_django_db(item):
+        return False
+
+    cls = getattr(item, "cls", None)
+    if isinstance(cls, type):
+        tc_cls, tx_cls, stc_cls = _django_testcase_classes()
+        if tc_cls is not None and issubclass(cls, tc_cls):
+            return True
+        if (
+            stc_cls is not None
+            and issubclass(cls, stc_cls)
+            and not (tx_cls is not None and issubclass(cls, tx_cls))
+            and bool(getattr(cls, "databases", None))
+        ):
+            return True
+
+    if item.get_closest_marker("django_db") is not None:
+        return True
+
+    fnames = getattr(item, "fixturenames", ())
+    if fnames:
+        if allow_ambiguous_db and "db" in fnames:
+            return True
+        for fx in _UNAMBIGUOUS_ORDINARY_DJANGO_DB_FIXTURES:
+            if fx in fnames:
+                return True
+        if "django_db_blocker" in fnames and _item_explicitly_uses_django_db_blocker(item):
+            return True
+    if allow_ambiguous_db and _item_may_dynamically_request_django_db(item):
+        return True
+    return False
+
+
+def _items_need_unflushed_django_db(items: list[Any], *, allow_ambiguous_db: bool = True) -> bool:
+    return any(
+        _item_needs_unflushed_django_db(item, allow_ambiguous_db=allow_ambiguous_db)
+        for item in items
+    )
+
+
 class _Inventory:
     """Index one pytest session by fixture/marker component and optional subshard."""
 
@@ -1436,23 +1758,53 @@ class _Inventory:
                     self._jobs[owner, self.file_counts[owner]] = chunk
                     self.file_counts[owner] += 1
 
-        # Workers must agree on the actual item multiset for *each* possible
-        # assignment before any of those jobs can be executed.
+        allow_ambiguous_db = _django_runtime_active() or any(
+            _item_uses_transactional_django_db(it)
+            or it.get_closest_marker("django_db") is not None
+            for it in items
+        )
+        self.clean_django_jobs: list[list[int]] = [
+            [owner, split]
+            for (owner, split), chunk in sorted(self._jobs.items())
+            if _items_need_unflushed_django_db(chunk, allow_ambiguous_db=allow_ambiguous_db)
+        ]
+
+        # Workers must agree on the actual item multiset and clean-DB classification
+        # for *each* possible assignment before any of those jobs can be executed.
         assignments = [
             (key, sorted(it.nodeid for it in chunk))
             for key, chunk in sorted(self._jobs.items())
         ]
         self.digest = hashlib.sha256(
-            json.dumps([self.file_groups, assignments], separators=(",", ":")).encode()
+            json.dumps(
+                [self.file_groups, assignments, self.clean_django_jobs],
+                separators=(",", ":"),
+            ).encode()
         ).hexdigest()
         self.final = False
+        self.last_pulled_jobs: list[list[int]] = []
 
-    def pull(self, chan: _JsonChannel, unit_id: str, *, first: bool) -> list[Any]:
-        payload = {"event": "inventory_next", "unit_id": unit_id}
+    def pull(
+        self,
+        chan: _JsonChannel,
+        unit_id: str,
+        *,
+        first: bool,
+        flushed_django_db: bool = False,
+    ) -> list[Any]:
+        payload: dict[str, Any] = {
+            "event": "inventory_next",
+            "unit_id": unit_id,
+            "flushed_django_db": bool(flushed_django_db),
+        }
         if first:
             payload.update(
-                event="inventory_ready", inventory_digest=self.digest,
-                item_count=self.item_count, file_groups=self.file_groups, file_counts=self.file_counts,
+                event="inventory_ready",
+                inventory_digest=self.digest,
+                item_count=self.item_count,
+                file_groups=self.file_groups,
+                file_counts=self.file_counts,
+                clean_django_jobs=self.clean_django_jobs,
             )
         chan.send(payload)
         request = chan.recv()
@@ -1462,6 +1814,7 @@ class _Inventory:
         jobs = request["jobs"]
         if not jobs and not self.final:
             raise RuntimeError("non-final inventory assignment must include work")
+        self.last_pulled_jobs = [[int(owner), int(split)] for owner, split in jobs]
         selected = []
         for owner, split in jobs:
             # Pop rather than look up so duplicate work cannot execute twice.

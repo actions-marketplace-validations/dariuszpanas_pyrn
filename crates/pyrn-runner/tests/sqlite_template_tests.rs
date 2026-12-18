@@ -407,6 +407,8 @@ def test_flush(django_db_setup, django_user_model):
         ..RunConfig::default()
     };
     // A fresh worker must clone only migrations, never the previous worker's seed.
+    // Consecutive pure-transactional `django_db(transaction=True)` units reuse the same
+    // worker with zero extra recycles (`db_template_hits == 1` across both files on `-w 1`).
     for (source, expected_hits, expected_xfails) in
         [(rollback, 0, 2), (rollback, 1, 2), (flush, 1, 0)]
     {

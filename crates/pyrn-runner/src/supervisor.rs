@@ -342,6 +342,13 @@ pub struct LiveWorker {
     /// True once this worker ran an untraced permanently-tainted unit or suspended monitoring
     /// on a tainted tail item; must recycle before executing any traced cacheable unit.
     pub ran_untraced_unit: bool,
+    /// True once this worker has flushed Django DB state at runtime (via transactional
+    /// Django DB test, dynamic `transactional_db`/`live_server` request, or `flush` command).
+    /// Known-ordinary `SqliteDjango` units recycle proactively before dispatch; transactional/mixed
+    /// units dispatch directly and let the worker's exact collected-item check recycle only if a
+    /// collected item needs an unflushed Django DB (non-Django and pure-transactional units reuse
+    /// the worker with zero recycles).
+    pub ran_transactional_django: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
@@ -561,11 +568,17 @@ impl LiveWorker {
         let ev: WorkerEvent = serde_json::from_str(line.trim_end())
             .with_context(|| format!("decode worker event: {}", line.trim()))?;
         if let WorkerEvent::UnitDone {
-            output_closed: true,
+            output_closed,
+            flushed_django_db,
             ..
         } = ev
         {
-            self.output_closed = true;
+            if output_closed {
+                self.output_closed = true;
+            }
+            if flushed_django_db {
+                self.ran_transactional_django = true;
+            }
         }
         if matches!(
             ev,
@@ -573,6 +586,9 @@ impl LiveWorker {
                 unverified_audit_callback: true,
                 ..
             } | WorkerEvent::UnitCollectError {
+                unverified_audit_callback: true,
+                ..
+            } | WorkerEvent::UnitNeedsCleanDjangoWorker {
                 unverified_audit_callback: true,
                 ..
             } | WorkerEvent::UnitDone {
@@ -1088,6 +1104,7 @@ pub(crate) async fn spawn_worker_with_generation_and_sink(
         tainted_dynamic_plugin: false,
         output_closed: false,
         ran_untraced_unit: false,
+        ran_transactional_django: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
         independent_conftests: hello.independent_conftests,
@@ -1711,6 +1728,7 @@ pub(crate) async fn spawn_worker_pool_with_sink(
             tainted_dynamic_plugin: false,
             output_closed: false,
             ran_untraced_unit: false,
+            ran_transactional_django: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
             independent_conftests: hello.independent_conftests,
@@ -3602,18 +3620,32 @@ impl PoolExecState {
                         let paths = inventory
                             .as_ref()
                             .map_or(std::slice::from_ref(file), |u| u.paths.as_slice());
-                        let (conftest_scopes_snap, adopted) = {
+                        let (
+                            conftest_scopes_snap,
+                            adopted,
+                            rerun_is_transactional,
+                            rerun_is_mixed,
+                            rerun_needs_clean_django,
+                        ) = {
                             let q = self.shared_queue.lock().await;
                             (
                                 q.file_conftest_scopes().clone(),
                                 q.non_isolated_conftests_for_paths(paths),
+                                q.paths_have_transactional_django_db(paths),
+                                q.paths_likely_mixed_django_db(paths),
+                                q.paths_use_django_db(paths),
                             )
                         };
+                        let mut force_clean_django_rerun =
+                            (!rerun_is_transactional || rerun_is_mixed) && rerun_needs_clean_django;
                         while !remaining_nodeids.is_empty() {
                             let chosen_idx = worker_pool.iter().rposition(|cand| {
                                 worker_compatible_with_paths(
                                     &cand.loaded_subdir_conftests,
-                                    cand.needs_recycle() || (cfg.trace && cand.ran_untraced_unit),
+                                    cand.needs_recycle()
+                                        || (cfg.trace && cand.ran_untraced_unit)
+                                        || (force_clean_django_rerun
+                                            && cand.ran_transactional_django),
                                     paths,
                                     &conftest_scopes_snap,
                                 )
@@ -3709,6 +3741,8 @@ impl PoolExecState {
                                 estimated_ms: 100.0,
                                 retry_attempt: attempt,
                                 priority: true,
+                                has_transactional_django_db: rerun_is_transactional,
+                                likely_mixed_django_db: rerun_is_mixed,
                                 speculative_custom_paths: inventory
                                     .as_ref()
                                     .map(|u| u.speculative_custom_paths.clone())
@@ -3727,7 +3761,7 @@ impl PoolExecState {
                                         &self.testrun_uid,
                                         &mut w,
                                         &unit,
-                                        collection,
+                                        &collection,
                                         cfg.markers.as_deref(),
                                         cfg.keyword.as_deref(),
                                         cfg.test_timeout_secs.max(1),
@@ -3757,7 +3791,7 @@ impl PoolExecState {
                                     &self.testrun_uid,
                                     &mut w,
                                     &unit,
-                                    collection,
+                                    &collection,
                                     cfg.markers.as_deref(),
                                     cfg.keyword.as_deref(),
                                     cfg.test_timeout_secs.max(1),
@@ -3772,6 +3806,18 @@ impl PoolExecState {
                                 )
                                 .await
                             };
+                            if rerun.flushed_django_db {
+                                w.ran_transactional_django = true;
+                            }
+                            if rerun.needs_clean_django_worker {
+                                w.ran_transactional_django = true;
+                                worker_pool.push(w);
+                                if force_clean_django_rerun {
+                                    break;
+                                }
+                                force_clean_django_rerun = true;
+                                continue;
+                            }
                             if w.unverified_audit_callback == Some(true)
                                 || (cfg.trace && w.unverified_audit_callback.is_none())
                             {
@@ -4236,7 +4282,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
 
     let mut queue = queue;
     for (slot_idx, &lane) in lanes.iter().enumerate() {
-        queue.register_worker_slot(slot_idx, lane, BTreeSet::new(), false);
+        queue.register_worker_slot(slot_idx, lane, BTreeSet::new(), false, false);
     }
     let mut state = PoolExecState::new(
         queue,
@@ -4412,6 +4458,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         tainted_dynamic_plugin: false,
                         output_closed: false,
                         ran_untraced_unit: false,
+                        ran_transactional_django: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
                         independent_conftests: hello.independent_conftests,
@@ -4472,6 +4519,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     output_closed: false,
                     ran_untraced_unit: false,
+                    ran_transactional_django: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -4538,6 +4586,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     output_closed: false,
                     ran_untraced_unit: false,
+                    ran_transactional_django: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -4708,6 +4757,7 @@ pub(crate) async fn execute_on_pool_with_daemon_stream(
             w.lane,
             w.loaded_subdir_conftests.clone(),
             w.needs_recycle(),
+            w.ran_transactional_django,
         );
     }
     let state = PoolExecState::new(
@@ -4871,6 +4921,17 @@ impl PendingItemChecks {
         }
         checks
     }
+
+    fn restore(&mut self, checks: BTreeMap<String, String>) {
+        for (nodeid, check) in checks {
+            if let Some((file, _)) = nodeid.split_once("::") {
+                self.0
+                    .entry(file.to_owned())
+                    .or_default()
+                    .insert(nodeid, check);
+            }
+        }
+    }
 }
 
 fn valid_worker_hit(
@@ -4985,120 +5046,171 @@ async fn run_worker_loop(
         booting_general: Arc::clone(&booting_general),
         boot_notify: Arc::clone(&boot_notify),
     };
+    struct PendingCleanDjangoRetry {
+        unit: WorkUnit,
+        shard_positions: Vec<usize>,
+        collection: UnitCollection,
+        checks: Option<BTreeMap<String, String>>,
+    }
+    let mut pending_clean_retry: Option<PendingCleanDjangoRetry> = None;
 
     loop {
         if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
             break;
         }
-        // Check the reservations and pop under the same lock. Otherwise
-        // two workers can both see a single surplus unit and take two.
-        let pop_decision = loop {
-            let mut q = queue.lock().await;
-            if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
-                break PopDecision::Done;
+        let (
+            unit,
+            shard_positions,
+            collection,
+            unit_requires_proactive_clean_django,
+            reused_checks,
+            is_clean_django_retry,
+        ) = if let Some(retry) = pending_clean_retry.take() {
+            {
+                let mut q = queue.lock().await;
+                let adopted = q.non_isolated_conftests_for_paths(&retry.unit.paths);
+                worker.loaded_subdir_conftests.extend(adopted);
+                q.register_worker_slot(
+                    worker.slot_index,
+                    worker.lane,
+                    worker.loaded_subdir_conftests.clone(),
+                    false,
+                    retry.unit.has_transactional_django_db,
+                );
             }
-            // This session already pulled work until its inventory was exhausted.
-            // Another full collection belongs to a different worker.
-            // Recovery units are still eligible after a worker replacement.
-            if did_work && q.pending_inventory_session() {
-                break PopDecision::Done;
-            }
-            if did_work && worker.lane != ResourceLane::SerialExternal && !q.has_serial_external() {
-                let remaining = q.remaining();
-                let booting = booting_general.load(Ordering::Acquire);
-                let deadline = if stats.units_run >= 2 && remaining > booting {
-                    q.second_turn_deadline(booting, Instant::now())
-                } else {
-                    None
-                };
-                // Preserve one unit per still-booting peer for isolation.
-                // A second turn, where useful, is only a timed preference.
-                if (remaining > 0 && remaining <= booting) || deadline.is_some() {
-                    let boot_fut = boot_notify.notified();
-                    let mf_fut = maxfail_notify.notified();
-                    tokio::pin!(boot_fut);
-                    tokio::pin!(mf_fut);
-                    boot_fut.as_mut().enable();
-                    mf_fut.as_mut().enable();
-                    drop(q);
-                    if abort_flag.load(Ordering::Acquire)
-                        || maxfail_reached(&failure_count, maxfail)
-                        || booting_general.load(Ordering::Acquire) != booting
-                    {
+            (
+                retry.unit,
+                retry.shard_positions,
+                retry.collection,
+                false,
+                retry.checks,
+                true,
+            )
+        } else {
+            // Check the reservations and pop under the same lock. Otherwise
+            // two workers can both see a single surplus unit and take two.
+            let pop_decision = loop {
+                let mut q = queue.lock().await;
+                if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
+                    break PopDecision::Done;
+                }
+                // This session already pulled work until its inventory was exhausted.
+                // Another full collection belongs to a different worker.
+                // Recovery units are still eligible after a worker replacement.
+                if did_work && q.pending_inventory_session() {
+                    break PopDecision::Done;
+                }
+                if did_work
+                    && worker.lane != ResourceLane::SerialExternal
+                    && !q.has_serial_external()
+                {
+                    let remaining = q.remaining();
+                    let booting = booting_general.load(Ordering::Acquire);
+                    let deadline = if stats.units_run >= 2 && remaining > booting {
+                        q.second_turn_deadline(booting, Instant::now())
+                    } else {
+                        None
+                    };
+                    // Preserve one unit per still-booting peer for isolation.
+                    // A second turn, where useful, is only a timed preference.
+                    if (remaining > 0 && remaining <= booting) || deadline.is_some() {
+                        let boot_fut = boot_notify.notified();
+                        let mf_fut = maxfail_notify.notified();
+                        tokio::pin!(boot_fut);
+                        tokio::pin!(mf_fut);
+                        boot_fut.as_mut().enable();
+                        mf_fut.as_mut().enable();
+                        drop(q);
+                        if abort_flag.load(Ordering::Acquire)
+                            || maxfail_reached(&failure_count, maxfail)
+                            || booting_general.load(Ordering::Acquire) != booting
+                        {
+                            continue;
+                        }
+                        let timeout = async {
+                            match deadline {
+                                Some(t) => tokio::time::sleep_until(t.into()).await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        tokio::select! {
+                            () = boot_fut => {}
+                            () = mf_fut => {}
+                            () = timeout => {}
+                        }
                         continue;
                     }
-                    let timeout = async {
-                        match deadline {
-                            Some(t) => tokio::time::sleep_until(t.into()).await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    tokio::select! {
-                        () = boot_fut => {}
-                        () = mf_fut => {}
-                        () = timeout => {}
+                }
+                let decision = q.pop_for_worker(
+                    worker.slot_index,
+                    worker.lane,
+                    &worker.warm_files,
+                    &worker.loaded_subdir_conftests,
+                    worker.needs_recycle(),
+                    worker.ran_transactional_django,
+                );
+                if is_initial_boot && matches!(decision, PopDecision::Run(_)) {
+                    q.record_cold_dispatch(
+                        worker.slot_index,
+                        !did_work,
+                        worker.boot_ms,
+                        Instant::now(),
+                    );
+                    if did_work && q.remaining() == 0 {
+                        boot_notify.notify_waiters();
                     }
+                }
+                boot_guard.release();
+                break decision;
+            };
+            match pop_decision {
+                PopDecision::Run(u) => {
+                    let q = queue.lock().await;
+                    let adopted = q.non_isolated_conftests_for_paths(&u.paths);
+                    worker.loaded_subdir_conftests.extend(adopted);
+                    let positions = q.shard_positions(&u);
+                    let collection = q.unit_collection(&u);
+                    let requires_proactive_clean =
+                        q.unit_requires_proactive_clean_django_worker(&u);
+                    (
+                        u,
+                        positions,
+                        collection,
+                        requires_proactive_clean,
+                        None,
+                        false,
+                    )
+                }
+                PopDecision::RecycleWorker => {
+                    let Some(fresh_w) = recycle_slot_worker(
+                        worker,
+                        &spawn_spec,
+                        &listener,
+                        &queue,
+                        &results,
+                        &collect_errors,
+                        &warning_store,
+                        &failure_count,
+                        maxfail,
+                        &maxfail_notify,
+                        ndjson,
+                        &ndjson_emitted,
+                        &audit_callback_flag,
+                        trace,
+                        &progress,
+                        stdout_sink.clone(),
+                        false,
+                    )
+                    .await
+                    else {
+                        return (None, stats);
+                    };
+                    worker = fresh_w;
+                    pending_changed_paths.clear();
                     continue;
                 }
+                PopDecision::Done => break,
             }
-            let decision = q.pop_for_worker(
-                worker.slot_index,
-                worker.lane,
-                &worker.warm_files,
-                &worker.loaded_subdir_conftests,
-                worker.needs_recycle(),
-            );
-            if is_initial_boot && matches!(decision, PopDecision::Run(_)) {
-                q.record_cold_dispatch(
-                    worker.slot_index,
-                    !did_work,
-                    worker.boot_ms,
-                    Instant::now(),
-                );
-                if did_work && q.remaining() == 0 {
-                    boot_notify.notify_waiters();
-                }
-            }
-            boot_guard.release();
-            break decision;
-        };
-        let (unit, shard_positions, collection) = match pop_decision {
-            PopDecision::Run(u) => {
-                let q = queue.lock().await;
-                let adopted = q.non_isolated_conftests_for_paths(&u.paths);
-                worker.loaded_subdir_conftests.extend(adopted);
-                let positions = q.shard_positions(&u);
-                let collection = q.unit_collection(&u);
-                (u, positions, collection)
-            }
-            PopDecision::RecycleWorker => {
-                let Some(fresh_w) = recycle_slot_worker(
-                    worker,
-                    &spawn_spec,
-                    &listener,
-                    &queue,
-                    &results,
-                    &collect_errors,
-                    &warning_store,
-                    &failure_count,
-                    maxfail,
-                    &maxfail_notify,
-                    ndjson,
-                    &ndjson_emitted,
-                    &audit_callback_flag,
-                    trace,
-                    &progress,
-                    stdout_sink.clone(),
-                )
-                .await
-                else {
-                    return (None, stats);
-                };
-                worker = fresh_w;
-                pending_changed_paths.clear();
-                continue;
-            }
-            PopDecision::Done => break,
         };
         did_work = true;
         let _busy_guard = progress.worker_busy_guard_for_unit(
@@ -5108,8 +5220,8 @@ async fn run_worker_loop(
 
         // The flags only transition to true. Once any is set the
         // unified runner cannot store any results from this invocation.
-        // Finish every test and every hook. A requested trace, a possible
-        // cache hit or an impact run always retains full observation.
+        // Finish every test and every hook. A requested trace or a possible
+        // cache hit always retains full observation.
         if trace
             && trace_for_seed_only
             && (dynamic_plugin_flag.load(Ordering::Acquire)
@@ -5127,10 +5239,29 @@ async fn run_worker_loop(
             && untraced_tainted_files.as_ref().is_some_and(|set| {
                 !unit.paths.is_empty() && unit.paths.iter().all(|p| set.contains(p))
             });
+        let needs_django_recycle = !collect_only
+            && !inventory_session
+            && unit_requires_proactive_clean_django
+            && worker.ran_transactional_django;
+        let needs_trace_recycle = trace && !unit_all_tainted && worker.ran_untraced_unit;
         // Never execute a traced cacheable unit on a worker that previously ran
-        // untraced code (which could have populated memoized dependency caches).
-        if trace && !unit_all_tainted && worker.ran_untraced_unit {
-            queue.lock().await.push_front(unit);
+        // untraced code (which could have populated memoized dependency caches),
+        // and proactively recycle a flushed worker before a statically known
+        // ordinary (`Tier 0`) or likely-mixed (`Tier 1`) Django DB unit (eliminating
+        // wasted double-collection while preventing sibling thundering-herd recycles).
+        if needs_trace_recycle || needs_django_recycle {
+            let hold_for_clean_django = needs_django_recycle && !needs_trace_recycle;
+            let post_recycle_flushed = if hold_for_clean_django {
+                unit.has_transactional_django_db
+            } else {
+                false
+            };
+            let held_unit = if hold_for_clean_django {
+                Some(unit)
+            } else {
+                queue.lock().await.push_front(unit);
+                None
+            };
             let Some(fresh_w) = recycle_slot_worker(
                 worker,
                 &spawn_spec,
@@ -5148,17 +5279,31 @@ async fn run_worker_loop(
                 trace,
                 &progress,
                 stdout_sink.clone(),
+                post_recycle_flushed,
             )
             .await
             else {
+                if let Some(u) = held_unit {
+                    queue.lock().await.push_front(u);
+                }
                 return (None, stats);
             };
             worker = fresh_w;
+            did_work = false;
             pending_changed_paths.clear();
             sent_reflect_lines =
                 boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
+            if let Some(u) = held_unit {
+                pending_clean_retry = Some(PendingCleanDjangoRetry {
+                    unit: u,
+                    shard_positions,
+                    collection,
+                    checks: None,
+                });
+            }
             continue;
         }
+        let prev_flushed_django = worker.ran_transactional_django;
         let unit_trace = trace && !unit_all_tainted;
         if trace && !unit_trace {
             worker.ran_untraced_unit = true;
@@ -5191,7 +5336,7 @@ async fn run_worker_loop(
             keyword: keyword.clone(),
             shard_index: unit.shard_index,
             shard_total: unit.shard_total,
-            shard_positions,
+            shard_positions: shard_positions.clone(),
             explicit_nodeids: unit.explicit_nodeids.clone().map(Box::new),
             exclude_nodeids: unit.exclude_nodeids.clone().map(Box::new),
             fast_path,
@@ -5213,16 +5358,20 @@ async fn run_worker_loop(
             .map(Box::new),
         };
 
-        let mut checks = match &item_checks {
-            Some(pending)
-                if unit_trace
-                    && stats.restarts == 0
-                    && !worker.tainted_dynamic_plugin
-                    && worker.unverified_audit_callback == Some(false) =>
-            {
-                pending.lock().await.take_unit(&unit)
+        let mut checks = if let Some(saved) = reused_checks {
+            saved
+        } else {
+            match &item_checks {
+                Some(pending)
+                    if unit_trace
+                        && stats.restarts == 0
+                        && !worker.tainted_dynamic_plugin
+                        && worker.unverified_audit_callback == Some(false) =>
+                {
+                    pending.lock().await.take_unit(&unit)
+                }
+                _ => BTreeMap::new(),
             }
-            _ => BTreeMap::new(),
         };
         let mut poll_seed_veto = unit_trace && poll_seed_veto && !inventory_session;
         let mut dispatch = crate::scheduler::InventorySession::default();
@@ -5232,7 +5381,7 @@ async fn run_worker_loop(
             trace_for_seed_only,
             poll_seed_veto,
             item_checks: &checks,
-            collection,
+            collection: &collection,
         };
         if let Err(send_err) = worker.send_wire(&wire).await {
             queue.lock().await.push_front(unit);
@@ -5258,6 +5407,7 @@ async fn run_worker_loop(
                 worker.lane,
                 BTreeSet::new(),
                 false,
+                false,
             );
             continue;
         }
@@ -5270,6 +5420,8 @@ async fn run_worker_loop(
         let mut unit_failures_to_verify: Vec<String> = Vec::new();
         let mut current_test: Option<String> = None;
         let mut unit_finished = false;
+        let mut unit_done_ok = false;
+        let mut needs_clean_django_recycle = false;
         let mut fault_kind: Option<(&'static str, String)> = None;
         let mut hit_maxfail_locally = false;
         let mut cancelled_by_sibling = false;
@@ -5317,7 +5469,9 @@ async fn run_worker_loop(
                 Ok(Ok(Some(ev))) => match ev {
                     request @ (WorkerEvent::InventoryReady { .. }
                     | WorkerEvent::InventoryNext { .. }) => {
-                        if let WorkerEvent::InventoryReady { item_count, .. } = &request {
+                        if let WorkerEvent::InventoryReady { item_count, .. } = &request
+                            && unit.retry_attempt == 0
+                        {
                             // Each replica sees every item. Replace estimates once with equal
                             // shares of the known total, regardless of who executes each job.
                             let share = item_count / unit.shard_total
@@ -5346,7 +5500,8 @@ async fn run_worker_loop(
                                     1,
                                 );
                             }
-                            dispatch.reject()
+                            let mut q = queue.lock().await;
+                            dispatch.reject(q.inventory.as_mut())
                         };
                         let reply = serde_json::json!({
                             "cmd": "assign_inventory",
@@ -5358,6 +5513,46 @@ async fn run_worker_loop(
                             fault_kind =
                                 Some(("crashed", format!("inventory dispatch failed: {err}")));
                             break;
+                        }
+                    }
+                    WorkerEvent::UnitNeedsCleanDjangoWorker {
+                        unit_id,
+                        rejected_jobs,
+                        ..
+                    } => {
+                        if inventory_session {
+                            let accepted = unit_id == unit.unit_id
+                                && current_test.is_none()
+                                && !rejected_jobs.is_empty()
+                                && {
+                                    let mut q = queue.lock().await;
+                                    q.inventory.as_mut().is_some_and(|plan| {
+                                        dispatch.reject_for_clean_worker(plan, &rejected_jobs)
+                                    })
+                                };
+                            if !accepted {
+                                fault_kind = Some((
+                                    "crashed",
+                                    "unexpected clean-django inventory rejection".to_owned(),
+                                ));
+                                break;
+                            }
+                            worker.ran_transactional_django = true;
+                        } else {
+                            if unit_id != unit.unit_id
+                                || current_test.is_some()
+                                || !collected_nodeids.is_empty()
+                                || is_clean_django_retry
+                            {
+                                fault_kind = Some((
+                                    "crashed",
+                                    "unexpected clean-django worker recycle request".to_owned(),
+                                ));
+                                break;
+                            }
+                            worker.ran_transactional_django = true;
+                            needs_clean_django_recycle = true;
+                            unit_finished = true;
                         }
                     }
                     WorkerEvent::Warnings {
@@ -5416,6 +5611,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         if !empty_files.is_empty() {
@@ -5452,6 +5648,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         let added = {
@@ -5635,6 +5832,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         for p in &unit.paths {
@@ -5650,7 +5848,18 @@ async fn run_worker_loop(
                             0
                         };
                         stats.db_template_hits += hit_delta;
-                        progress.on_unit_finished();
+                        if !inventory_session {
+                            progress.on_unit_finished();
+                        }
+                        let predicted_flushed =
+                            prev_flushed_django || unit.has_transactional_django_db;
+                        if worker.ran_transactional_django != predicted_flushed {
+                            queue.lock().await.set_worker_slot_flushed_django_db(
+                                worker.slot_index,
+                                worker.ran_transactional_django,
+                            );
+                        }
+                        unit_done_ok = true;
                         unit_finished = true;
                     }
                     WorkerEvent::SessionFinalizationRequired
@@ -5665,6 +5874,11 @@ async fn run_worker_loop(
                         }
                         progress.collected(&unit.unit_id, 0);
                         progress.on_collection_error();
+                        if inventory_session
+                            && let Some(plan) = queue.lock().await.inventory.as_mut()
+                        {
+                            dispatch.release_clean(plan);
+                        }
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
@@ -5736,9 +5950,56 @@ async fn run_worker_loop(
         }
 
         if cancelled_by_sibling {
+            if inventory_session && let Some(plan) = queue.lock().await.inventory.as_mut() {
+                dispatch.release_clean(plan);
+            }
             worker.hard_kill().await;
             worker_alive = false;
             break;
+        }
+
+        if needs_clean_django_recycle {
+            let Some(fresh_w) = recycle_slot_worker(
+                worker,
+                &spawn_spec,
+                &listener,
+                &queue,
+                &results,
+                &collect_errors,
+                &warning_store,
+                &failure_count,
+                maxfail,
+                &maxfail_notify,
+                ndjson,
+                &ndjson_emitted,
+                &audit_callback_flag,
+                trace,
+                &progress,
+                stdout_sink.clone(),
+                unit.has_transactional_django_db,
+            )
+            .await
+            else {
+                if let Some(ref pending) = item_checks
+                    && !checks.is_empty()
+                {
+                    pending.lock().await.restore(checks);
+                }
+                queue.lock().await.push_front(unit);
+                return (None, stats);
+            };
+            worker = fresh_w;
+            did_work = false;
+            pending_changed_paths.clear();
+            sent_reflect_lines =
+                boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
+            pending_clean_retry = Some(PendingCleanDjangoRetry {
+                unit,
+                shard_positions,
+                collection,
+                checks: Some(checks),
+            });
+            continue;
         }
 
         if let Some((kind, reason)) = fault_kind {
@@ -5832,6 +6093,11 @@ async fn run_worker_loop(
                     let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
                     requeued_paths += half_paths.len();
                     replacements.push(format!("bisect-{rseq:04}"));
+                    let half_transactional = q.paths_have_transactional_django_db(&half_paths)
+                        || (unit.has_transactional_django_db
+                            && !q.has_transactional_django_metadata());
+                    let half_likely_mixed = q.paths_likely_mixed_django_db(&half_paths)
+                        || (unit.likely_mixed_django_db && !q.has_transactional_django_metadata());
                     q.push_front(WorkUnit {
                         unit_id: format!("bisect-{rseq:04}"),
                         lane: unit.lane,
@@ -5843,6 +6109,8 @@ async fn run_worker_loop(
                         estimated_ms: (unit.estimated_ms / 2.0).max(1.0),
                         retry_attempt: unit.retry_attempt + 1,
                         priority: true,
+                        has_transactional_django_db: half_transactional,
+                        likely_mixed_django_db: half_transactional && half_likely_mixed,
                         speculative_custom_paths: half_speculative,
                     });
                 }
@@ -5884,29 +6152,35 @@ async fn run_worker_loop(
                     estimated_ms: unit.estimated_ms,
                     retry_attempt: unit.retry_attempt + 1,
                     priority: true,
+                    has_transactional_django_db: unit.has_transactional_django_db,
+                    likely_mixed_django_db: unit.likely_mixed_django_db,
                     speculative_custom_paths: unit.speculative_custom_paths.clone(),
                 });
             }
 
             // A crashed session cannot request another batch. Keep its slot
             // available to drain unclaimed jobs even if every peer crashed.
-            let resume_inventory = if inventory_session
-                && blamed.is_some()
-                && !maxfail_reached(&failure_count, maxfail)
-            {
+            let resume_inventory = if inventory_session {
                 let mut q = queue.lock().await;
-                let resume = q
-                    .inventory
-                    .as_mut()
-                    .is_some_and(|plan| dispatch.replace_crashed(plan));
-                if resume {
-                    q.push_front(WorkUnit {
-                        retry_attempt: unit.retry_attempt + 1,
-                        priority: true,
-                        ..unit.clone()
-                    });
+                if blamed.is_some() && !maxfail_reached(&failure_count, maxfail) {
+                    let resume = q
+                        .inventory
+                        .as_mut()
+                        .is_some_and(|plan| dispatch.replace_crashed(plan));
+                    if resume {
+                        q.push_front(WorkUnit {
+                            retry_attempt: unit.retry_attempt + 1,
+                            priority: true,
+                            ..unit.clone()
+                        });
+                    }
+                    resume
+                } else {
+                    if let Some(plan) = q.inventory.as_mut() {
+                        dispatch.release_clean(plan);
+                    }
+                    false
                 }
-                resume
             } else {
                 false
             };
@@ -5982,7 +6256,66 @@ async fn run_worker_loop(
                 worker.lane,
                 BTreeSet::new(),
                 false,
+                false,
             );
+        } else if inventory_session && unit_done_ok {
+            // If this inventory session flushed Django DB state and additional ordinary/mixed
+            // inventory jobs remain unclaimed, recycle into a fresh clean worker to drain them.
+            let resume_clean = {
+                let mut q = queue.lock().await;
+                let can_resume = !abort_flag.load(Ordering::Acquire)
+                    && !maxfail_reached(&failure_count, maxfail);
+                let resume = if can_resume {
+                    q.inventory
+                        .as_mut()
+                        .is_some_and(|plan| dispatch.finish(plan))
+                } else {
+                    if let Some(plan) = q.inventory.as_mut() {
+                        dispatch.release_clean(plan);
+                    }
+                    false
+                };
+                if resume {
+                    q.push_front(WorkUnit {
+                        retry_attempt: unit.retry_attempt + 1,
+                        priority: true,
+                        ..unit.clone()
+                    });
+                }
+                resume
+            };
+            if !resume_clean {
+                progress.on_unit_finished();
+            } else {
+                let Some(fresh_w) = recycle_slot_worker(
+                    worker,
+                    &spawn_spec,
+                    &listener,
+                    &queue,
+                    &results,
+                    &collect_errors,
+                    &warning_store,
+                    &failure_count,
+                    maxfail,
+                    &maxfail_notify,
+                    ndjson,
+                    &ndjson_emitted,
+                    &audit_callback_flag,
+                    trace,
+                    &progress,
+                    stdout_sink.clone(),
+                    false,
+                )
+                .await
+                else {
+                    return (None, stats);
+                };
+                worker = fresh_w;
+                did_work = false;
+                pending_changed_paths.clear();
+                sent_reflect_lines =
+                    boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
+            }
         }
 
         // When both `--maxfail` and `--reruns` are active, verify this unit's failing tests
@@ -6005,9 +6338,10 @@ async fn run_worker_loop(
                     }
                     let mut attempt_remaining = remaining.clone();
                     let mut sub_seq = 0usize;
+                    let mut force_clean_django_rerun = false;
                     while !attempt_remaining.is_empty() && worker_alive {
                         sub_seq += 1;
-                        let rerun_unit = WorkUnit {
+                        let mut rerun_unit = WorkUnit {
                             unit_id: format!("ff-r{attempt}-s{sub_seq}"),
                             lane: worker.lane,
                             paths: inventory
@@ -6020,22 +6354,46 @@ async fn run_worker_loop(
                             estimated_ms: 100.0,
                             retry_attempt: attempt,
                             priority: true,
+                            has_transactional_django_db: false,
+                            likely_mixed_django_db: false,
                             speculative_custom_paths: inventory
                                 .as_ref()
                                 .map(|u| u.speculative_custom_paths.clone())
                                 .unwrap_or_default(),
                         };
-                        let (is_compat, adopted_conftests, collection) = {
+                        let (
+                            is_compat,
+                            adopted_conftests,
+                            collection,
+                            rerun_is_transactional,
+                            rerun_is_mixed,
+                        ) = {
                             let q = queue.lock().await;
+                            let rerun_is_transactional =
+                                q.paths_have_transactional_django_db(&rerun_unit.paths);
+                            let rerun_is_mixed = q.paths_likely_mixed_django_db(&rerun_unit.paths);
+                            let rerun_needs_clean_django = q.paths_use_django_db(&rerun_unit.paths);
+                            let proactive_clean = force_clean_django_rerun
+                                || ((!rerun_is_transactional || rerun_is_mixed)
+                                    && rerun_needs_clean_django);
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
-                                worker.needs_recycle(),
+                                worker.needs_recycle()
+                                    || (proactive_clean && worker.ran_transactional_django),
                                 &rerun_unit.paths,
                                 q.file_conftest_scopes(),
                             );
                             let adopted = q.non_isolated_conftests_for_paths(&rerun_unit.paths);
-                            (compat, adopted, q.unit_collection(&rerun_unit))
+                            (
+                                compat,
+                                adopted,
+                                q.unit_collection(&rerun_unit),
+                                rerun_is_transactional,
+                                rerun_is_mixed,
+                            )
                         };
+                        rerun_unit.has_transactional_django_db = rerun_is_transactional;
+                        rerun_unit.likely_mixed_django_db = rerun_is_mixed;
                         if !is_compat {
                             let Some(fresh_w) = recycle_slot_worker(
                                 worker,
@@ -6054,6 +6412,7 @@ async fn run_worker_loop(
                                 trace,
                                 &progress,
                                 stdout_sink.clone(),
+                                rerun_is_transactional,
                             )
                             .await
                             else {
@@ -6074,6 +6433,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 worker.needs_recycle(),
+                                worker.ran_transactional_django || rerun_is_transactional,
                             );
                         }
                         let rerun_cov_file =
@@ -6082,7 +6442,7 @@ async fn run_worker_loop(
                             &testrun_uid,
                             &mut worker,
                             &rerun_unit,
-                            collection,
+                            &collection,
                             markers.as_deref(),
                             keyword.as_deref(),
                             timeout_secs,
@@ -6096,6 +6456,17 @@ async fn run_worker_loop(
                             explicit_init_paths.as_deref().map(Vec::as_slice),
                         )
                         .await;
+                        if rerun.flushed_django_db {
+                            worker.ran_transactional_django = true;
+                        }
+                        if rerun.needs_clean_django_worker {
+                            worker.ran_transactional_django = true;
+                            if force_clean_django_rerun {
+                                break;
+                            }
+                            force_clean_django_rerun = true;
+                            continue;
+                        }
                         if worker.unverified_audit_callback == Some(true)
                             || (trace && worker.unverified_audit_callback.is_none())
                         {
@@ -6110,6 +6481,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         if let Some(needs_results) = rerun.session_finalization {
@@ -6208,6 +6580,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 BTreeSet::new(),
                                 false,
+                                false,
                             );
                             attempt_remaining.retain(|nid| !handled.contains(nid));
                         } else {
@@ -6262,7 +6635,7 @@ async fn run_worker_loop(
         }
     }
 
-    if did_work {
+    if did_work || stats.units_run > 0 {
         stats.wall_active_ms = round3(active_t0.elapsed().as_secs_f64() * 1000.0);
     }
     stats.collect_ms = round3(stats.collect_ms);
@@ -6290,9 +6663,20 @@ async fn recycle_slot_worker(
     trace: bool,
     progress: &LiveProgress,
     stdout_sink: Option<SharedStdoutSink>,
+    post_recycle_flushed: bool,
 ) -> Option<LiveWorker> {
     let slot = worker.slot_index;
     let lane = worker.lane;
+    // Advertise the target post-recycle clean/flushed state before shutting down and booting
+    // the replacement so sibling flushed workers do not thundering-herd recycle for the same
+    // remaining ordinary/mixed work.
+    queue.lock().await.register_worker_slot(
+        slot,
+        lane,
+        BTreeSet::new(),
+        false,
+        post_recycle_flushed,
+    );
     let wid = worker.worker_id.clone();
     let wid_tag = if worker.generation == 0 {
         wid.clone()
@@ -6364,10 +6748,13 @@ async fn recycle_slot_worker(
     .await
     {
         Ok(new_w) => {
-            queue
-                .lock()
-                .await
-                .register_worker_slot(slot, lane, BTreeSet::new(), false);
+            queue.lock().await.register_worker_slot(
+                slot,
+                lane,
+                BTreeSet::new(),
+                false,
+                post_recycle_flushed,
+            );
             Some(new_w)
         }
         Err(err) => {
@@ -6447,6 +6834,8 @@ struct FlakeRerunResult {
     dynamic_plugin_registered: bool,
     session_finalization: Option<bool>,
     trace_backend: Option<String>,
+    needs_clean_django_worker: bool,
+    flushed_django_db: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6454,7 +6843,7 @@ async fn run_single_unit_for_flake(
     testrun_uid: &str,
     worker: &mut LiveWorker,
     unit: &WorkUnit,
-    collection: UnitCollection,
+    collection: &UnitCollection,
     markers: Option<&str>,
     keyword: Option<&str>,
     timeout_secs: u64,
@@ -6478,6 +6867,8 @@ async fn run_single_unit_for_flake(
         dynamic_plugin_registered: false,
         session_finalization: None,
         trace_backend: None,
+        needs_clean_django_worker: false,
+        flushed_django_db: false,
     };
     let cmd = WorkerCommand::RunUnit {
         unit_id: unit.unit_id.clone(),
@@ -6567,15 +6958,21 @@ async fn run_single_unit_for_flake(
                         res.traces.push(*tr);
                     }
                 }
+                WorkerEvent::UnitNeedsCleanDjangoWorker { .. } => {
+                    res.needs_clean_django_worker = true;
+                    break;
+                }
                 WorkerEvent::UnitDone {
                     dynamic_plugin_registered,
                     trace_backend,
+                    flushed_django_db,
                     ..
                 } => {
                     if dynamic_plugin_registered {
                         res.dynamic_plugin_registered = true;
                     }
                     res.trace_backend = trace_backend;
+                    res.flushed_django_db = flushed_django_db;
                     break;
                 }
                 WorkerEvent::UnitCollectError {
@@ -7026,6 +7423,8 @@ mod tests {
             estimated_ms: 1.0,
             retry_attempt: 0,
             priority: false,
+            has_transactional_django_db: false,
+            likely_mixed_django_db: false,
             speculative_custom_paths: Vec::new(),
         };
         assert!(pending.take_unit(&unit).is_empty());
@@ -7282,6 +7681,8 @@ mod tests {
             line_count: 5,
             estimated_tests: 1,
             has_module_fixture: false,
+            has_transactional_django_db: false,
+            likely_mixed_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
