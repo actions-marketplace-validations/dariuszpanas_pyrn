@@ -873,6 +873,7 @@ impl AffinityWorkQueue {
             });
 
             let mut lane = ResourceLane::Hermetic;
+            let mut parallel_lane = ResourceLane::Hermetic;
             let mut est_ms = 0.0f64;
             let mut paths = Vec::with_capacity(group.len());
             let any_explicit = group.iter().any(|f| {
@@ -885,6 +886,9 @@ impl AffinityWorkQueue {
             let mut group_speculative = Vec::new();
             for f in &group {
                 lane = strictest_lane(lane, f.lane);
+                if f.lane != ResourceLane::SerialExternal {
+                    parallel_lane = strictest_lane(parallel_lane, f.lane);
+                }
                 est_ms += estimate_file_ms(f, history);
                 paths.push(f.rel_path.clone());
                 if f.speculative_custom_file {
@@ -923,13 +927,7 @@ impl AffinityWorkQueue {
                 priority: group_priority,
                 speculative_custom_paths: group_speculative,
             };
-            let units = match lane {
-                ResourceLane::Hermetic => &mut package_hermetic_units,
-                ResourceLane::SqliteDjango => &mut package_sqlite_units,
-                ResourceLane::SerialExternal => &mut package_serial_units,
-            };
             if let Some(groups) = inventory_groups
-                && lane != ResourceLane::SerialExternal
                 && planning_workers > 1
             {
                 debug_assert_eq!(unit.paths.len(), files.len());
@@ -968,11 +966,18 @@ impl AffinityWorkQueue {
                         (priority, splits)
                     });
                 if plan.replicas() > 1 && !(is_auto && files.len() <= 2 && plan.replicas() <= 2) {
+                    debug_assert!(files.iter().any(|f| f.lane != ResourceLane::SerialExternal));
+                    unit.lane = parallel_lane;
                     unit.shard_total = plan.replicas();
                     unit.estimated_ms /= unit.shard_total as f64;
                     inventory = Some(plan);
                 }
             }
+            let units = match unit.lane {
+                ResourceLane::Hermetic => &mut package_hermetic_units,
+                ResourceLane::SqliteDjango => &mut package_sqlite_units,
+                ResourceLane::SerialExternal => &mut package_serial_units,
+            };
             // One collection session per worker. Which tests it executes is
             // decided only after the worker reports its final pytest inventory.
             for index in 0..unit.shard_total {
@@ -1004,16 +1009,26 @@ impl AffinityWorkQueue {
 
             let est_ms = estimate_file_ms(f, history);
 
-            // Split large explicit nodeid subsets cleanly across shards too.
+            // Split large or measured-slow explicit nodeid subsets cleanly across shards using
+            // greedy LPT bin-packing while keeping overlapping parent/child selectors together
+            // and preserving intra-shard declaration order.
             if let Some(nids) = explicit {
+                let clusters = cluster_explicit_nodeids(nids);
+                let (weights, has_measured_nids, slow_explicit) =
+                    explicit_cluster_weights(history, &clusters, est_ms);
+                let subset_est_ms = if has_measured_nids {
+                    weights.iter().sum::<f64>().max(1.0)
+                } else {
+                    est_ms
+                };
                 let shards = if shard_heavy
                     && planning_workers >= 2
                     && f.lane != ResourceLane::SerialExternal
-                    && nids.len() >= 8
+                    && (clusters.len() >= 8 || (slow_explicit >= 2 && clusters.len() >= 2))
                 {
-                    compute_file_shard_count(
+                    let base_shards = compute_file_shard_count(
                         f,
-                        est_ms,
+                        est_ms.max(subset_est_ms),
                         history,
                         planning_workers,
                         total_est_ms,
@@ -1022,28 +1037,63 @@ impl AffinityWorkQueue {
                         worker_test_share,
                         allow_module_fixture_sharding,
                         false,
-                    )
-                    .min(nids.len() / 4)
-                    .max(1)
+                    );
+                    if slow_explicit >= 2
+                        && !f.has_module_fixture
+                        && !crate::discovery::has_stateful_class(&f.abs_path)
+                    {
+                        let target_shard_ms =
+                            ((total_est_ms / (planning_workers.max(1) as f64)) * 0.6).max(180.0);
+                        let significant =
+                            weights.iter().filter(|&&ms| ms >= target_shard_ms).count();
+                        let cap = (clusters.len() / 4)
+                            .max(slow_explicit)
+                            .max(significant)
+                            .min(clusters.len());
+                        let needed = (subset_est_ms / target_shard_ms).ceil() as usize;
+                        base_shards
+                            .max(needed)
+                            .min(planning_workers.clamp(2, 32))
+                            .min(cap)
+                            .max(1)
+                    } else {
+                        base_shards.min(clusters.len() / 4).max(1)
+                    }
                 } else {
                     1
                 };
                 if shards > 1 {
                     sharded_files.insert(f.rel_path.clone(), Vec::new());
                 }
-                for shard_idx in 0..shards {
-                    let subset: Vec<String> = if shards == 1 {
-                        nids.clone()
-                    } else {
-                        nids.iter()
-                            .enumerate()
-                            .filter(|(idx, _)| idx % shards == shard_idx)
-                            .map(|(_, s)| s.clone())
-                            .collect()
-                    };
-                    if subset.is_empty() {
-                        continue;
-                    }
+                let packed_subsets: Vec<(Vec<String>, f64)> = if shards == 1 {
+                    vec![(nids.clone(), subset_est_ms)]
+                } else if let Some((bins, loads)) = lpt_pack_indices(&weights, shards, None) {
+                    let total_weight = weights.iter().sum::<f64>().max(1.0);
+                    bins.into_iter()
+                        .zip(loads)
+                        .filter(|(bin, _)| !bin.is_empty())
+                        .map(|(bin, load)| {
+                            let mut member_idxs: Vec<usize> = bin
+                                .into_iter()
+                                .flat_map(|cluster_idx| clusters[cluster_idx].1.iter().copied())
+                                .collect();
+                            member_idxs.sort_unstable();
+                            let subset = member_idxs
+                                .into_iter()
+                                .map(|idx| nids[idx].clone())
+                                .collect();
+                            let shard_est_ms = if has_measured_nids {
+                                load.max(1.0)
+                            } else {
+                                (est_ms * (load / total_weight)).max(1.0)
+                            };
+                            (subset, shard_est_ms)
+                        })
+                        .collect()
+                } else {
+                    vec![(nids.clone(), subset_est_ms)]
+                };
+                for (subset, shard_est_ms) in packed_subsets {
                     let unit = WorkUnit {
                         unit_id: format!("u{next_id:04}"),
                         lane: f.lane,
@@ -1052,7 +1102,7 @@ impl AffinityWorkQueue {
                         shard_total: 1,
                         explicit_nodeids: Some(subset),
                         exclude_nodeids: excluded.clone(),
-                        estimated_ms: est_ms / (shards as f64),
+                        estimated_ms: shard_est_ms,
                         retry_attempt: 0,
                         priority: is_priority,
                         speculative_custom_paths: if f.speculative_custom_file {
@@ -1116,12 +1166,26 @@ impl AffinityWorkQueue {
                     1
                 };
 
+            let mut shard_est_loads: Option<Vec<f64>> = None;
             if shards > 1 {
                 let positions = if history.file_ms.contains_key(&f.rel_path)
                     && !f.speculative_custom_file
                     && excluded.is_none()
                 {
-                    function_shard_positions(history, f, shards).unwrap_or_default()
+                    if let Some((pos, loads)) =
+                        function_shard_positions_with_loads(history, f, shards)
+                    {
+                        let total_load = loads.iter().sum::<f64>().max(1.0);
+                        shard_est_loads = Some(
+                            loads
+                                .into_iter()
+                                .map(|load| (est_ms * (load / total_load)).max(1.0))
+                                .collect(),
+                        );
+                        pos
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 };
@@ -1129,6 +1193,10 @@ impl AffinityWorkQueue {
             }
 
             for shard_idx in 0..shards {
+                let shard_est_ms = shard_est_loads
+                    .as_ref()
+                    .and_then(|loads| loads.get(shard_idx).copied())
+                    .unwrap_or(est_ms / (shards as f64));
                 let unit = WorkUnit {
                     unit_id: format!("u{next_id:04}"),
                     lane: f.lane,
@@ -1137,7 +1205,7 @@ impl AffinityWorkQueue {
                     shard_total: shards,
                     explicit_nodeids: None,
                     exclude_nodeids: excluded.clone(),
-                    estimated_ms: est_ms / (shards as f64),
+                    estimated_ms: shard_est_ms,
                     retry_attempt: 0,
                     priority: is_priority,
                     speculative_custom_paths: if f.speculative_custom_file {
@@ -1190,8 +1258,18 @@ impl AffinityWorkQueue {
         hermetic_units.extend(package_hermetic_units);
         sqlite_units.extend(package_sqlite_units);
         serial_units.extend(package_serial_units);
-        hermetic_units.extend(bundled_herm_empty);
-        sqlite_units.extend(bundled_sqlite_empty);
+
+        // Priority-first then LPT ordering: `--ff` failed files start first, followed by measured
+        // heavy-tail critical-path units ahead of fast `empty_candidates`, then longest estimated
+        // duration first so heavy-tail items start at t=0.
+        merge_and_sort_lane(&mut hermetic_units, bundled_herm_empty, history);
+        merge_and_sort_lane(&mut sqlite_units, bundled_sqlite_empty, history);
+        serial_units.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| b.estimated_ms.total_cmp(&a.estimated_ms))
+                .then_with(|| a.unit_id.cmp(&b.unit_id))
+        });
 
         let mut pkg_roots_sorted: Vec<(String, usize)> = package_root_counts.into_iter().collect();
         pkg_roots_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1212,7 +1290,11 @@ impl AffinityWorkQueue {
         // can still supply a full pool, while two ordinary files shouldn't pay
         // for a second cold interpreter just because they contain an I/O call.
         let auto_workers = is_auto.then_some(
-            if files.len() <= 2 && scheduled_units <= 2 && serial_units.is_empty() {
+            if files.len() <= 2
+                && scheduled_units <= 2
+                && serial_units.is_empty()
+                && sharded_files.is_empty()
+            {
                 1
             } else {
                 planning_workers
@@ -1233,15 +1315,6 @@ impl AffinityWorkQueue {
             slowest_file_unsharded_reason: None,
         };
 
-        // Priority-first then LPT ordering: `--ff` failed files start first, followed by longest
-        // estimated duration first so heavy-tail items start at t=0.
-        let lpt_cmp = |a: &WorkUnit, b: &WorkUnit| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| b.estimated_ms.total_cmp(&a.estimated_ms))
-                .then_with(|| a.unit_id.cmp(&b.unit_id))
-        };
-        hermetic_units.sort_by(lpt_cmp);
         // The first reflective import can persist for the rest of a worker's
         // run. Defer small untimed producers. Keep long, measured, sharded
         // and grouped work in its normal priority and LPT order.
@@ -1257,8 +1330,6 @@ impl AffinityWorkQueue {
                     })
             });
         }
-        sqlite_units.sort_by(lpt_cmp);
-        serial_units.sort_by(lpt_cmp);
 
         let total_hermetic = hermetic_units.len();
         let total_sqlite = sqlite_units.len();
@@ -1344,6 +1415,42 @@ impl AffinityWorkQueue {
             units[..=i].rotate_right(1);
             units[0].priority = true;
         }
+    }
+
+    /// Place units that still need cache-seed tracing ahead of 100%-permanently-tainted units
+    /// so workers finish traced units before disarming monitoring, avoiding unnecessary recycles.
+    /// Preserves explicit `priority` units and relative order within each group.
+    pub(crate) fn prefer_cacheable_before_tainted(
+        &mut self,
+        untraced_tainted_files: &BTreeSet<String>,
+    ) {
+        if untraced_tainted_files.is_empty() {
+            return;
+        }
+        let reorder = |lane: &mut VecDeque<WorkUnit>| {
+            if lane.len() < 2 {
+                return;
+            }
+            let is_all_tainted = |u: &WorkUnit| {
+                !u.priority
+                    && !u.paths.is_empty()
+                    && u.paths.iter().all(|p| untraced_tainted_files.contains(p))
+            };
+            let mut front = VecDeque::with_capacity(lane.len());
+            let mut back = VecDeque::new();
+            while let Some(u) = lane.pop_front() {
+                if is_all_tainted(&u) {
+                    back.push_back(u);
+                } else {
+                    front.push_back(u);
+                }
+            }
+            front.extend(back);
+            *lane = front;
+        };
+        reorder(&mut self.hermetic);
+        reorder(&mut self.sqlite_django);
+        reorder(&mut self.serial_external);
     }
 
     /// Start at most one intact unit early, before unrelated imports can taint
@@ -1554,6 +1661,10 @@ impl AffinityWorkQueue {
 
     pub(crate) fn take_progress_estimates(&mut self) -> HashMap<String, usize> {
         std::mem::take(&mut self.progress_estimates)
+    }
+
+    pub(crate) fn progress_estimates_total(&self) -> usize {
+        self.progress_estimates.values().sum()
     }
 
     /// Snapshot the bounded scheduling diagnostics captured when this queue was constructed.
@@ -2687,6 +2798,10 @@ fn uses_repeated_subprocess_helper(graph: &DependencyGraph, path: &str) -> bool 
     false
 }
 
+const COLD_HEAVY_IO_FLOOR_MS: f64 = 500.0;
+const COLD_IO_MAX_PRIOR_MS: f64 = 1500.0;
+const COLD_WAIT_MAX_PRIOR_MS: f64 = 1600.0;
+
 fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
     if let Some(&hist_ms) = history.file_ms.get(&f.rel_path) {
         return hist_ms.max(1.0);
@@ -2697,10 +2812,26 @@ fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
         ResourceLane::SerialExternal => 500.0,
     };
     let import_prior = (f.line_count as f64) * 0.08;
-    // Apply the blocking-I/O prior only to observed decorated cases, without
-    // assuming every parameter in a mixed file starts an interpreter.
-    let (subprocess_tests, _, _) = crate::discovery::recorded_sharding_hints(&f.abs_path);
-    (f.estimated_tests as f64 * per_test + import_prior + subprocess_tests as f64 * 120.).max(15.0)
+    // Apply blocking-I/O, subprocess, and timer priors on cold runs so small-count heavy
+    // integration files schedule ahead of fast pure-unit mocked files rather than near 15 ms,
+    // while staying below cold sharding cliffs so timeout upper bounds never over-shard.
+    let (subprocess_tests, _, wait_ms) = crate::discovery::recorded_sharding_hints(&f.abs_path);
+    let mut heavy_prior = 0.0_f64;
+    if subprocess_tests > 0 {
+        heavy_prior =
+            heavy_prior.max((subprocess_tests as f64 * 120.0).max(COLD_HEAVY_IO_FLOOR_MS));
+    }
+    if crate::discovery::file_has_blocking_io(&f.abs_path) {
+        let io_prior = (COLD_HEAVY_IO_FLOOR_MS + f.estimated_tests.saturating_sub(1) as f64 * 80.0)
+            .min(COLD_IO_MAX_PRIOR_MS);
+        heavy_prior = heavy_prior.max(io_prior);
+    }
+    if wait_ms > 0 {
+        let wait_prior =
+            (COLD_HEAVY_IO_FLOOR_MS + f64::from(wait_ms) * 0.25).min(COLD_WAIT_MAX_PRIOR_MS);
+        heavy_prior = heavy_prior.max(wait_prior);
+    }
+    (f.estimated_tests as f64 * per_test + import_prior + heavy_prior).max(15.0)
 }
 
 fn unit_non_isolated_conftests<'a>(
@@ -2719,6 +2850,209 @@ fn unit_non_isolated_conftests<'a>(
 }
 
 const SMALL_UNIT_MAX_MS: f64 = 400.0;
+const SLOW_TEST_SHARD_MS: f64 = 500.0;
+const HEAVY_TAIL_PRIORITY_MS: f64 = SMALL_UNIT_MAX_MS;
+
+fn lookup_nodeid_duration_ms(history: &TimingHistory, nodeid: &str) -> Option<f64> {
+    if let Some(&ms) = history.test_ms.get(nodeid)
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        return Some(ms);
+    }
+    let mut sum = 0.0_f64;
+    let mut found = false;
+    for suffix in ["[", "::"] {
+        let prefix = format!("{nodeid}{suffix}");
+        for (k, &ms) in history.test_ms.range(prefix.clone()..) {
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            if ms.is_finite() && ms >= 0.0 {
+                sum += ms;
+                found = true;
+            }
+        }
+    }
+    found.then_some(sum)
+}
+
+/// Yield enclosing parent selectors matching `pyrn_worker.py::_nodeid_owners` (enclosing file,
+/// unparametrized function for parametrized nodeids, and enclosing classes).
+fn nodeid_owners(nid: &str) -> Vec<String> {
+    let mut owners = Vec::new();
+    let Some((file, rest)) = nid.split_once("::") else {
+        return owners;
+    };
+    owners.push(file.to_owned());
+    let (mut case, has_bracket) = match rest.split_once('[') {
+        Some((prefix, _)) => (prefix, true),
+        None => (rest, false),
+    };
+    if !has_bracket {
+        case = case.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+    }
+    while !case.is_empty() {
+        owners.push(format!("{file}::{case}"));
+        case = case.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+    }
+    owners
+}
+
+/// Group overlapping parent/child and duplicate explicit selectors under their broadest present
+/// selector so sharding never splits a parent selector and a covered descendant into different
+/// shards (which would execute the covered test twice), while preserving every original selector
+/// in the owning shard for pytest missing-nodeid validation.
+fn cluster_explicit_nodeids(nids: &[String]) -> Vec<(&str, Vec<usize>)> {
+    let present: HashSet<&str> = nids.iter().map(String::as_str).collect();
+    let mut cluster_pos: HashMap<&str, usize> = HashMap::new();
+    let mut clusters: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (idx, nid) in nids.iter().enumerate() {
+        let rep: &str = nodeid_owners(nid)
+            .into_iter()
+            .filter_map(|owner| present.get(owner.as_str()).copied())
+            .min_by_key(|owner| owner.len())
+            .unwrap_or(nid.as_str());
+        if let Some(&pos) = cluster_pos.get(rep) {
+            clusters[pos].1.push(idx);
+        } else {
+            let pos = clusters.len();
+            cluster_pos.insert(rep, pos);
+            clusters.push((rep, vec![idx]));
+        }
+    }
+    clusters
+}
+
+fn explicit_cluster_weights(
+    history: &TimingHistory,
+    clusters: &[(&str, Vec<usize>)],
+    est_ms: f64,
+) -> (Vec<f64>, bool, usize) {
+    let mut known_opt = Vec::with_capacity(clusters.len());
+    let mut known_vals = Vec::new();
+    let mut slow_count = 0usize;
+    for &(rep, _) in clusters {
+        let dur = lookup_nodeid_duration_ms(history, rep);
+        if let Some(ms) = dur {
+            if ms >= SLOW_TEST_SHARD_MS {
+                slow_count += 1;
+            }
+            known_vals.push(ms);
+        }
+        known_opt.push(dur);
+    }
+    let has_measured = !known_vals.is_empty();
+    let fallback_ms = if has_measured {
+        known_vals.sort_by(f64::total_cmp);
+        known_vals[known_vals.len() / 2].max(1.0)
+    } else {
+        (est_ms / (clusters.len().max(1) as f64)).max(1.0)
+    };
+    let weights = known_opt
+        .into_iter()
+        .map(|opt| opt.unwrap_or(fallback_ms).max(0.0))
+        .collect();
+    (weights, has_measured, slow_count)
+}
+
+/// Partition `0..durations_ms.len()` across `shards` bins using greedy Longest-Processing-Time
+/// (LPT) bin-packing. Items are assigned in descending duration order (ties broken by original
+/// index) to the lightest shard (ties broken by item count, then shard index). Each bin is sorted
+/// back into ascending original index order so intra-shard declaration order is preserved.
+fn lpt_pack_indices(
+    durations_ms: &[f64],
+    shards: usize,
+    max_items_per_shard: Option<usize>,
+) -> Option<(Vec<Vec<usize>>, Vec<f64>)> {
+    if shards == 0 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..durations_ms.len()).collect();
+    order.sort_by(|&a, &b| {
+        durations_ms[b]
+            .total_cmp(&durations_ms[a])
+            .then_with(|| a.cmp(&b))
+    });
+    let mut bins = vec![Vec::new(); shards];
+    let mut loads = vec![0.0_f64; shards];
+    for idx in order {
+        let shard = (0..shards)
+            .filter(|&s| max_items_per_shard.is_none_or(|cap| bins[s].len() < cap))
+            .min_by(|&a, &b| {
+                loads[a]
+                    .total_cmp(&loads[b])
+                    .then_with(|| bins[a].len().cmp(&bins[b].len()))
+                    .then_with(|| a.cmp(&b))
+            })?;
+        bins[shard].push(idx);
+        loads[shard] += durations_ms[idx].max(0.0);
+    }
+    for bin in &mut bins {
+        bin.sort_unstable();
+    }
+    Some((bins, loads))
+}
+
+fn is_measured_heavy_unit(unit: &WorkUnit, history: &TimingHistory) -> bool {
+    if unit.paths.iter().any(|p| {
+        history
+            .file_ms
+            .get(p)
+            .is_some_and(|&ms| ms >= HEAVY_TAIL_PRIORITY_MS)
+    }) {
+        return true;
+    }
+    unit.estimated_ms >= HEAVY_TAIL_PRIORITY_MS
+        && unit.explicit_nodeids.as_ref().is_some_and(|nids| {
+            nids.iter()
+                .any(|nid| lookup_nodeid_duration_ms(history, nid).is_some())
+        })
+}
+
+fn merge_and_sort_lane(
+    units: &mut Vec<WorkUnit>,
+    mut empty_units: Vec<WorkUnit>,
+    history: &TimingHistory,
+) {
+    let heavy_ids: HashSet<String> = if empty_units.is_empty() {
+        HashSet::new()
+    } else {
+        units
+            .iter()
+            .filter(|u| is_measured_heavy_unit(u, history))
+            .map(|u| u.unit_id.clone())
+            .collect()
+    };
+    let defer_empty = !heavy_ids.is_empty();
+    let empty_ids: HashSet<String> = empty_units
+        .iter_mut()
+        .map(|u| {
+            if defer_empty {
+                u.priority = false;
+            }
+            u.unit_id.clone()
+        })
+        .collect();
+    units.extend(empty_units);
+    let tier = |u: &WorkUnit| -> u8 {
+        let is_empty = empty_ids.contains(&u.unit_id);
+        match (u.priority, defer_empty, is_empty) {
+            (true, _, false) => 0,
+            (_, true, false) if heavy_ids.contains(&u.unit_id) => 1,
+            (_, true, true) => 2,
+            (_, true, false) => 3,
+            (true, false, true) => 1,
+            (false, false, _) => 2,
+        }
+    };
+    units.sort_by(|a, b| {
+        tier(a)
+            .cmp(&tier(b))
+            .then_with(|| b.estimated_ms.total_cmp(&a.estimated_ms))
+            .then_with(|| a.unit_id.cmp(&b.unit_id))
+    });
+}
 
 fn batch_small_units(
     units: Vec<WorkUnit>,
@@ -2989,11 +3323,20 @@ fn batch_empty_candidate_units(
 /// Function order and historical parameter counts are predictions only. Every
 /// worker receives the same assignment, independent of local parameter IDs,
 /// item subclasses or wrapper metadata. No historical node ID filters collection.
+#[cfg(test)]
 fn function_shard_positions(
     history: &TimingHistory,
     file: &DiscoveredFile,
     shards: usize,
 ) -> Option<Vec<usize>> {
+    function_shard_positions_with_loads(history, file, shards).map(|(positions, _)| positions)
+}
+
+fn function_shard_positions_with_loads(
+    history: &TimingHistory,
+    file: &DiscoveredFile,
+    shards: usize,
+) -> Option<(Vec<usize>, Vec<f64>)> {
     use ruff_python_ast::Stmt;
 
     let prefix = format!("{}::", file.rel_path);
@@ -3046,24 +3389,22 @@ fn function_shard_positions(
     {
         return None;
     }
-    let mut order: Vec<_> = (0..costs.len()).collect();
-    order.sort_by(|&a, &b| costs[b].total_cmp(&costs[a]));
     let capacity = costs.len().div_ceil(shards);
-    let mut loads = vec![0.0_f64; shards];
-    let mut sizes = vec![0usize; shards];
+    let packed = lpt_pack_indices(&costs, shards, Some(capacity))
+        .filter(|(_, loads)| loads.iter().all(|&load| load < target))
+        .or_else(|| {
+            lpt_pack_indices(&costs, shards, None).filter(|(bins, loads)| {
+                bins.iter().all(|b| !b.is_empty()) && loads.iter().all(|&load| load < target)
+            })
+        })?;
+    let (bins, loads) = packed;
     let mut positions = vec![0; costs.len()];
-    for i in order {
-        let shard = (0..shards)
-            .filter(|&s| sizes[s] < capacity)
-            .min_by(|&a, &b| loads[a].total_cmp(&loads[b]).then(sizes[a].cmp(&sizes[b])))?;
-        loads[shard] += costs[i];
-        if loads[shard] >= target {
-            return None;
+    for (shard, bin) in bins.into_iter().enumerate() {
+        for idx in bin {
+            positions[idx] = shard;
         }
-        sizes[shard] += 1;
-        positions[i] = shard;
     }
-    Some(positions)
+    Some((positions, loads))
 }
 
 fn file_test_durations(history: &TimingHistory, rel_path: &str) -> Vec<f64> {
@@ -3252,14 +3593,22 @@ fn compute_shard_count(
         if est_ms < tail_threshold {
             return 1;
         }
-        let item_count = file_test_durations(history, &f.rel_path)
-            .len()
-            .max(f.estimated_tests);
-        let item_cap = item_count / 2;
+        let durs = file_test_durations(history, &f.rel_path);
+        let item_count = durs.len().max(f.estimated_tests);
+        let target_shard_ms = (worker_share_ms * 0.6).max(180.0);
+        let slow_tests = durs.iter().filter(|&&ms| ms >= SLOW_TEST_SHARD_MS).count();
+        let item_cap = if slow_tests >= 2 {
+            let significant_tests = durs.iter().filter(|&&ms| ms >= target_shard_ms).count();
+            (item_count / 2)
+                .max(slow_tests)
+                .max(significant_tests)
+                .min(item_count)
+        } else {
+            item_count / 2
+        };
         if item_cap < 2 {
             return 1;
         }
-        let target_shard_ms = (worker_share_ms * 0.6).max(180.0);
         let needed = (est_ms / target_shard_ms).ceil() as usize;
         return needed.clamp(2, max_shards.min(item_cap));
     }
@@ -3337,6 +3686,9 @@ fn compute_shard_count(
 
 #[cfg(test)]
 mod cold_start_tests;
+
+#[cfg(test)]
+mod heavy_tail_tests;
 
 #[cfg(test)]
 mod partial_cache_tests;
@@ -4879,6 +5231,134 @@ def ordinary(fn):
         assert_eq!(
             queue.unsharded_reason_for_file("test_hook.py", dir.path(), true),
             Some("strict_module_hook")
+        );
+    }
+
+    #[test]
+    fn per_worker_inventory_keeps_parallel_units_when_mixed_with_serial_external() {
+        let make = |name: &str, lane: ResourceLane| DiscoveredFile {
+            rel_path: name.to_owned(),
+            abs_path: PathBuf::from(name),
+            lane,
+            estimated_tests: 4,
+            line_count: 25,
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        };
+        let files = vec![
+            make("tests/test_pg_0.py", ResourceLane::SerialExternal),
+            make("tests/test_pg_1.py", ResourceLane::SerialExternal),
+            make("tests/test_fast_0.py", ResourceLane::Hermetic),
+            make("tests/test_fast_1.py", ResourceLane::Hermetic),
+        ];
+        let worker_groups: WorkerGroups = files
+            .iter()
+            .map(|f| {
+                (
+                    f.rel_path.clone(),
+                    BTreeSet::from(["collection hook".to_owned()]),
+                )
+            })
+            .collect();
+        let inventory_groups = WorkerGroups::new();
+        let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+            &files,
+            &TimingHistory::default(),
+            2,
+            true,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            HashMap::new(),
+            &worker_groups,
+            Some(&inventory_groups),
+            false,
+            None,
+        );
+        assert_eq!((herm_units, sqlite_units), (2, 0));
+        assert!(!queue.has_serial_external());
+        assert!(queue.pending_inventory_session());
+
+        // Serial-only PerWorker suites still stay on the single serial_external lane.
+        let serial_only = files[..2].to_vec();
+        let serial_groups: WorkerGroups = serial_only
+            .iter()
+            .map(|f| {
+                (
+                    f.rel_path.clone(),
+                    BTreeSet::from(["collection hook".to_owned()]),
+                )
+            })
+            .collect();
+        let (serial_q, s_herm, s_sqlite) = AffinityWorkQueue::build_with_worker_groups(
+            &serial_only,
+            &TimingHistory::default(),
+            2,
+            true,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            HashMap::new(),
+            &serial_groups,
+            Some(&inventory_groups),
+            false,
+            None,
+        );
+        assert_eq!((s_herm, s_sqlite), (0, 0));
+        assert!(serial_q.has_serial_external());
+        assert!(!serial_q.pending_inventory_session());
+    }
+
+    #[test]
+    fn prefer_cacheable_before_tainted_preserves_priority_and_relative_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mk_file = |name: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, "def test_x():\n    assert True\n").unwrap();
+            DiscoveredFile {
+                rel_path: name.to_owned(),
+                abs_path: p,
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 1,
+                line_count: 2,
+                has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
+            }
+        };
+        let files = vec![
+            mk_file("test_a_tainted.py"),
+            mk_file("test_b_clean.py"),
+            mk_file("test_c_tainted.py"),
+            mk_file("test_d_clean.py"),
+        ];
+        let history = TimingHistory::default();
+        let (mut queue, _, _) = AffinityWorkQueue::build(&files, &history, 1, false, None, None);
+        // Mark the first tainted file as priority to verify priority stays ahead of everything.
+        if let Some(u) = queue
+            .hermetic
+            .iter_mut()
+            .find(|u| u.paths == vec!["test_a_tainted.py".to_owned()])
+        {
+            u.priority = true;
+        }
+        let tainted: BTreeSet<String> = ["test_a_tainted.py", "test_c_tainted.py"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        queue.prefer_cacheable_before_tainted(&tainted);
+        let order: Vec<&str> = queue.hermetic.iter().map(|u| u.paths[0].as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "test_a_tainted.py",
+                "test_b_clean.py",
+                "test_d_clean.py",
+                "test_c_tainted.py",
+            ]
         );
     }
 }

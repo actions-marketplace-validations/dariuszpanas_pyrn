@@ -25,7 +25,7 @@ use crate::isolation::{
     should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep, validate_cov_fail_under,
     validate_cov_filters, validate_cov_report_specs,
 };
-use crate::progress::{LiveProgress, LogProgress};
+use crate::progress::{DaemonStreamSender, LiveProgress, LogProgress, ProgressTickerGuard};
 use crate::protocol::{
     CheckedRunUnit, ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile,
     ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome,
@@ -67,6 +67,10 @@ const MAX_HELLO_FRAME_BYTES: usize = 64 * 1024;
 
 /// Per-socket timeout for an unauthenticated connection to deliver a valid `Hello` frame.
 const HELLO_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Grace period for the worker OS process to exit once `SessionClosed` has already confirmed
+/// pytest teardown, warnings, stdio flushes, and coverage shard save completed cleanly.
+const POST_SESSION_CLOSED_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Maximum byte length for authenticated worker NDJSON event frames (64 MiB).
 const MAX_WORKER_EVENT_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -335,6 +339,9 @@ pub struct LiveWorker {
     pub tainted_dynamic_plugin: bool,
     /// A test closed an output stream needed by subsequent collection or capture.
     pub output_closed: bool,
+    /// True once this worker ran an untraced permanently-tainted unit or suspended monitoring
+    /// on a tainted tail item; must recycle before executing any traced cacheable unit.
+    pub ran_untraced_unit: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
@@ -629,6 +636,7 @@ impl LiveWorker {
                     }
                     Ok(Ok(Some(WorkerEvent::SessionClosed { .. }))) => {
                         session_closed = true;
+                        break;
                     }
                     Ok(Ok(Some(_))) => {}
                     Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
@@ -636,13 +644,17 @@ impl LiveWorker {
             }
         }
 
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or_default();
-        let wait_res = if remaining.is_zero() {
+        let wait_budget = if session_closed {
+            POST_SESSION_CLOSED_EXIT_GRACE
+        } else {
+            deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default()
+        };
+        let wait_res = if wait_budget.is_zero() {
             Err(())
         } else {
-            tokio::time::timeout(remaining, self.child.wait())
+            tokio::time::timeout(wait_budget, self.child.wait())
                 .await
                 .map_err(|_| ())
         };
@@ -669,10 +681,14 @@ impl LiveWorker {
                 self.hard_kill().await;
             }
             Err(()) => {
-                errors.push(format!(
-                    "worker {} session shutdown timed out before completion",
-                    self.worker_id
-                ));
+                // Once `SessionClosed` arrived, pytest session teardown and coverage flush
+                // already completed; a lingering non-daemon thread only stalls OS exit.
+                if !session_closed {
+                    errors.push(format!(
+                        "worker {} session shutdown timed out before completion",
+                        self.worker_id
+                    ));
+                }
                 self.hard_kill().await;
             }
         }
@@ -982,6 +998,12 @@ pub async fn spawn_worker(
     spawn_worker_with_generation(spec, listener, slot_index, lane, restarts, restarts).await
 }
 
+/// Callback receiving UTF-8 stdout chunks from `-s` / `--capture=no` warm workers.
+pub(crate) type StdoutChunkFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Swappable shared stdout sink installed during streaming daemon runs.
+pub(crate) type SharedStdoutSink = Arc<std::sync::RwLock<Option<StdoutChunkFn>>>;
+
 /// Spawn a single isolated Python worker with independent fault-restart (`restarts`) and
 /// process-generation (`generation`) counters.
 pub async fn spawn_worker_with_generation(
@@ -991,6 +1013,21 @@ pub async fn spawn_worker_with_generation(
     lane: ResourceLane,
     restarts: u32,
     generation: u32,
+) -> Result<LiveWorker> {
+    spawn_worker_with_generation_and_sink(
+        spec, listener, slot_index, lane, restarts, generation, None,
+    )
+    .await
+}
+
+pub(crate) async fn spawn_worker_with_generation_and_sink(
+    spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    slot_index: usize,
+    lane: ResourceLane,
+    restarts: u32,
+    generation: u32,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> Result<LiveWorker> {
     let worker_id = format!("w{slot_index}-{}", lane.as_str());
     let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
@@ -1015,7 +1052,7 @@ pub async fn spawn_worker_with_generation(
     let sandbox = sandbox.attach_worker(&child);
     let pid = child.id().unwrap_or(0);
 
-    let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
+    let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout, stdout_sink);
 
     let hello = match accept_matching_worker(
         listener,
@@ -1050,6 +1087,7 @@ pub async fn spawn_worker_with_generation(
         loaded_subdir_conftests: BTreeSet::new(),
         tainted_dynamic_plugin: false,
         output_closed: false,
+        ran_untraced_unit: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
         independent_conftests: hello.independent_conftests,
@@ -1185,7 +1223,41 @@ impl StderrPipeCapture {
     }
 }
 
-fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> StderrPipeCapture {
+fn forward_utf8_chunks(pending: &mut Vec<u8>, chunk: &[u8], cb: &dyn Fn(&str)) {
+    pending.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                if !valid.is_empty() {
+                    cb(valid);
+                }
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&pending[..valid_up_to]) {
+                        cb(prefix);
+                    }
+                    pending.drain(..valid_up_to);
+                }
+                if let Some(bad_len) = err.error_len() {
+                    cb("\u{FFFD}");
+                    pending.drain(..bad_len);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn attach_pipe_drainers(
+    child: &mut Child,
+    passthrough_stdout: bool,
+    stdout_sink: Option<SharedStdoutSink>,
+) -> StderrPipeCapture {
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_eof = Arc::new(AtomicBool::new(false));
     let stderr_notify = Arc::new(Notify::new());
@@ -1213,13 +1285,38 @@ fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> StderrPi
     if let Some(mut out_pipe) = child.stdout.take() {
         tokio::spawn(async move {
             let mut sink = [0u8; 4096];
+            let mut pending_utf8: Vec<u8> = Vec::new();
             while let Ok(n) = out_pipe.read(&mut sink).await {
                 if n == 0 {
                     break;
                 }
                 if passthrough_stdout {
+                    let forward = stdout_sink
+                        .as_ref()
+                        .and_then(|slot| slot.read().ok().and_then(|g| g.clone()));
+                    if let Some(cb) = forward {
+                        forward_utf8_chunks(&mut pending_utf8, &sink[..n], &*cb);
+                    } else {
+                        let mut out = std::io::stdout().lock();
+                        if !pending_utf8.is_empty() {
+                            let _ = out.write_all(&pending_utf8);
+                            pending_utf8.clear();
+                        }
+                        let _ = out.write_all(&sink[..n]);
+                        let _ = out.flush();
+                    }
+                }
+            }
+            if passthrough_stdout && !pending_utf8.is_empty() {
+                let forward = stdout_sink
+                    .as_ref()
+                    .and_then(|slot| slot.read().ok().and_then(|g| g.clone()));
+                if let Some(cb) = forward {
+                    let text = String::from_utf8_lossy(&pending_utf8);
+                    cb(text.as_ref());
+                } else {
                     let mut out = std::io::stdout().lock();
-                    let _ = out.write_all(&sink[..n]);
+                    let _ = out.write_all(&pending_utf8);
                     let _ = out.flush();
                 }
             }
@@ -1335,9 +1432,22 @@ fn spawn_single_worker_slot(
     Ok((slot_index, lane, worker_id, pid, proc, sandbox))
 }
 
+#[cfg(test)]
 fn launch_worker_processes_with<F>(
     spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
+    spawn_slot: F,
+) -> Result<Vec<LaunchedWorker>>
+where
+    F: Fn(usize, ResourceLane) -> Result<SpawnedWorkerSlot> + Sync,
+{
+    launch_worker_processes_with_sink(spec, lanes, None, spawn_slot)
+}
+
+fn launch_worker_processes_with_sink<F>(
+    spec: &WorkerSpawnSpec,
+    lanes: &[ResourceLane],
+    stdout_sink: Option<SharedStdoutSink>,
     spawn_slot: F,
 ) -> Result<Vec<LaunchedWorker>>
 where
@@ -1392,7 +1502,11 @@ where
 
     let mut launched = Vec::with_capacity(expected_count);
     for (slot_index, lane, worker_id, pid, mut proc, sandbox) in raw_spawned {
-        let stderr = attach_pipe_drainers(proc.child_mut(), spec.passthrough_stdout);
+        let stderr = attach_pipe_drainers(
+            proc.child_mut(),
+            spec.passthrough_stdout,
+            stdout_sink.clone(),
+        );
         launched.push(LaunchedWorker {
             slot_index,
             lane,
@@ -1411,6 +1525,7 @@ fn launch_worker_processes(
     lanes: &[ResourceLane],
     first_slot: usize,
     prepared_prefix: Option<&Path>,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> Result<Vec<LaunchedWorker>> {
     if lanes.is_empty() {
         return Ok(Vec::new());
@@ -1426,7 +1541,7 @@ fn launch_worker_processes(
     let use_selective_pycache = pycache_prefix.is_some()
         && should_use_selective_pycache_bootstrap(&spec.python_exe, &spec.project_root);
 
-    launch_worker_processes_with(spec, lanes, |slot_index, lane| {
+    launch_worker_processes_with_sink(spec, lanes, stdout_sink, |slot_index, lane| {
         spawn_single_worker_slot(
             spec,
             first_slot + slot_index,
@@ -1443,8 +1558,17 @@ pub async fn spawn_worker_pool(
     listener: &Arc<Mutex<TcpListener>>,
     lanes: &[ResourceLane],
 ) -> Result<Vec<LiveWorker>> {
+    spawn_worker_pool_with_sink(spec, listener, lanes, None).await
+}
+
+pub(crate) async fn spawn_worker_pool_with_sink(
+    spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    lanes: &[ResourceLane],
+    stdout_sink: Option<SharedStdoutSink>,
+) -> Result<Vec<LiveWorker>> {
     let expected_count = lanes.len();
-    let mut launched = launch_worker_processes(spec, lanes, 0, None)?;
+    let mut launched = launch_worker_processes(spec, lanes, 0, None, stdout_sink)?;
 
     let expected_ids: HashSet<String> = launched.iter().map(|lw| lw.worker_id.clone()).collect();
     let max_inflight = expected_count.saturating_mul(4).max(32);
@@ -1586,6 +1710,7 @@ pub async fn spawn_worker_pool(
             loaded_subdir_conftests: BTreeSet::new(),
             tainted_dynamic_plugin: false,
             output_closed: false,
+            ran_untraced_unit: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
             independent_conftests: hello.independent_conftests,
@@ -1729,6 +1854,7 @@ pub(crate) struct ColdCache<'a> {
     pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
     pub(crate) seed_sources: Option<&'a dyn pyrn_core::TreeSource>,
     pub(crate) trace_for_seed_only: bool,
+    pub(crate) untraced_tainted_files: Option<&'a BTreeSet<String>>,
     /// Defer coverage report generation and `--cov-fail-under` enforcement to a caller that
     /// combines this run's `.coverage` output with another lane (used by hybrid quarantine mode).
     pub(crate) skip_cov_reports: bool,
@@ -1801,6 +1927,28 @@ pub(crate) async fn execute_cold_run_for_hybrid_lane(
         None,
     ))
     .await
+}
+
+pub(crate) async fn execute_prepared_cold_run_defer_finish(
+    plan: PreparedColdRun,
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
+) -> Result<(RunReport, bool)> {
+    let mut streamed_live = false;
+    let report = Box::pin(execute_prepared_cold_run(
+        plan,
+        cfg,
+        exclude_nodeids_by_file,
+        auth_base_cfg_dir,
+        graph,
+        ColdCache::default(),
+        false,
+        Some(&mut streamed_live),
+    ))
+    .await?;
+    Ok((report, streamed_live))
 }
 
 pub(crate) fn worker_groups_for_run(
@@ -1881,6 +2029,64 @@ pub(crate) fn discover_run_files(
     )
 }
 
+pub(crate) struct PreparedColdRun {
+    t_start: Instant,
+    discovery_ms: u64,
+    parsed_cov_reports: Vec<crate::isolation::CoverageReportKind>,
+    validated_fail_under: Option<f64>,
+    resolved_cov_config: Option<PathBuf>,
+    effective_cov_sysmon: bool,
+    pyrn_cfg: PyrnConfig,
+    merged_env: BTreeMap<String, String>,
+    effective_python_exe: String,
+    env_addopts: Option<String>,
+    env_pythonpath: Option<String>,
+    resolved_targets: crate::discovery::ResolvedTargets,
+    grouping: crate::discovery::PackageGrouping,
+    needs_sqlite_template: bool,
+    cache: CacheLayout,
+    last_failed_store: LastFailedStore,
+    history: TimingHistory,
+    initial_budget: crate::resources::ResourceBudget,
+    priority_files: Option<BTreeSet<String>>,
+    files: Vec<DiscoveredFile>,
+    nodeid_filters_by_file: BTreeMap<String, Vec<String>>,
+    worker_extra_args: Vec<String>,
+    conftest_seed_dir: Option<PathBuf>,
+    extra_conftest_seeds: Vec<PathBuf>,
+    worker_groups: crate::worker_groups::WorkerGroups,
+    inventory_groups: Option<crate::worker_groups::WorkerGroups>,
+    learn_collection_reflection: bool,
+    reflection_hints: Option<BTreeSet<String>>,
+    scopes: Option<HashMap<String, crate::discovery::FileConftestScope>>,
+    queue: AffinityWorkQueue,
+    herm_units: usize,
+    sqlite_units: usize,
+    has_serial: bool,
+    cold_progress: Option<ProgressTickerGuard>,
+}
+
+impl PreparedColdRun {
+    pub(crate) fn is_confirmed_single_unit(&self) -> bool {
+        self.queue.remaining() == 1
+            && !self.grouping.needs_check(&self.files)
+            && !self.queue.pending_inventory_session()
+    }
+
+    pub(crate) fn files_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn discovery_ms(&self) -> u64 {
+        self.discovery_ms
+    }
+}
+
+pub(crate) enum ColdPlanOutcome {
+    Empty(Box<RunReport>),
+    Ready(Box<PreparedColdRun>),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_cold_run_inner(
     cfg: &RunConfig,
@@ -1892,12 +2098,46 @@ async fn execute_cold_run_inner(
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
+    match prepare_cold_run_plan(
+        cfg,
+        exclude_nodeids_by_file,
+        auth_pyrn_cfg,
+        auth_base_cfg_dir,
+        graph,
+    )
+    .await?
+    {
+        ColdPlanOutcome::Empty(report) => Ok(*report),
+        ColdPlanOutcome::Ready(plan) => {
+            Box::pin(execute_prepared_cold_run(
+                *plan,
+                cfg,
+                exclude_nodeids_by_file,
+                auth_base_cfg_dir,
+                graph,
+                cold_cache,
+                emit_run_finished,
+                streamed_live_out,
+            ))
+            .await
+        }
+    }
+}
+
+pub(crate) async fn prepare_cold_run_plan(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
+) -> Result<ColdPlanOutcome> {
     let t_start = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
     let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
     let effective_cov_sysmon = cfg.coverage_enabled();
+    let cold_progress = LiveProgress::start_cold_run(cfg, t_start);
 
     let t_disc = Instant::now();
     let mut pyrn_cfg = match auth_pyrn_cfg {
@@ -1931,27 +2171,24 @@ async fn execute_cold_run_inner(
                 &cfg.project_root,
                 Some(&merged_env),
             ));
-    let migrations_hash = if needs_sqlite_template {
-        compute_migrations_hash(&cfg.project_root, &cfg.python_exe)
-    } else {
-        "no-django-sqlite".to_owned()
-    };
+    // Defer `compute_migrations_hash` until worker execution so static single-unit
+    // auto-bypass never computes a SQLite template it will not use.
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
         cfg.role,
         &cfg.project_root,
         &cfg.python_exe,
-        &migrations_hash,
+        "no-django-sqlite",
     )?;
-    let mut last_failed_store =
+    let last_failed_store =
         LastFailedStore::load_existing(&cache.last_failed_path, &cfg.project_root);
-    let mut history = TimingHistory::load(&cache.timings_path);
+    let history = TimingHistory::load(&cache.timings_path);
     let initial_budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, None);
 
     let effective_caller_explicit = if cfg.last_failed {
         if last_failed_store.is_empty() {
             if cfg.last_failed_no_failures == LastFailedNoFailures::None {
-                return Ok(empty_report(
+                return Ok(ColdPlanOutcome::Empty(Box::new(empty_report(
                     "cold",
                     cfg.role,
                     cfg.tier,
@@ -1959,7 +2196,7 @@ async fn execute_cold_run_inner(
                     "last_failed_none",
                     t_start.elapsed().as_millis() as u64,
                     t_disc.elapsed().as_millis() as u64,
-                ));
+                ))));
             }
             cfg.explicit_nodeids_by_file.clone()
         } else {
@@ -2016,7 +2253,7 @@ async fn execute_cold_run_inner(
                 .await?;
             }
         }
-        return Ok(report);
+        return Ok(ColdPlanOutcome::Empty(Box::new(report)));
     }
 
     let mut conftest_pythonpath = pyrn_cfg.source_roots.clone();
@@ -2043,7 +2280,7 @@ async fn execute_cold_run_inner(
         &conftest_pythonpath,
     );
 
-    let mut worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
+    let worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
         auth_base_cfg_dir.unwrap_or(&cfg.project_root),
         &pyrn_cfg,
         cfg.config_file.as_deref(),
@@ -2063,6 +2300,7 @@ async fn execute_cold_run_inner(
     let conftest_seed_dir = seeds
         .next()
         .or_else(|| find_conftest_seed_dir(&cfg.project_root, &files));
+    let extra_conftest_seeds: Vec<PathBuf> = seeds.collect();
     let (worker_groups, inventory_groups) = worker_groups_for_run(
         &cfg.project_root,
         &files,
@@ -2084,31 +2322,29 @@ async fn execute_cold_run_inner(
             .iter()
             .any(|file| file.lane == ResourceLane::SqliteDjango))
     .then(|| history.collection_reflection_hints(&files, graph));
-    let build = |files: &[DiscoveredFile], scopes| {
-        AffinityWorkQueue::build_with_worker_groups(
-            files,
-            &history,
-            initial_budget.selected_workers,
-            cfg.shard_heavy,
-            &nodeid_filters_by_file,
-            exclude_nodeids_by_file,
-            priority_files.as_ref(),
-            cfg.priority_empty_candidates.as_ref(),
-            scopes,
-            &worker_groups,
-            inventory_groups.as_ref(),
-            crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
-                .is_some_and(module_fixture_sharding_enabled),
-            reflection_hints.as_ref(),
-        )
-    };
-    let check_lifetimes = initial_budget.selected_workers > 1
-        && grouping.needs_check(&files)
-        && !files
-            .iter()
-            .any(|file| file.lane == ResourceLane::SerialExternal);
+    let non_serial_files = files
+        .iter()
+        .filter(|file| file.lane != ResourceLane::SerialExternal)
+        .count();
+    let check_lifetimes =
+        initial_budget.selected_workers > 1 && non_serial_files > 1 && grouping.needs_check(&files);
     let scopes = check_lifetimes.then(|| file_conftest_scopes.clone());
-    let (mut queue, mut herm_units, mut sqlite_units) = build(&files, file_conftest_scopes);
+    let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+        &files,
+        &history,
+        initial_budget.selected_workers,
+        cfg.shard_heavy,
+        &nodeid_filters_by_file,
+        exclude_nodeids_by_file,
+        priority_files.as_ref(),
+        cfg.priority_empty_candidates.as_ref(),
+        file_conftest_scopes,
+        &worker_groups,
+        inventory_groups.as_ref(),
+        crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
+            .is_some_and(module_fixture_sharding_enabled),
+        reflection_hints.as_ref(),
+    );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
 
@@ -2144,7 +2380,103 @@ async fn execute_cold_run_inner(
                 .await?;
             }
         }
-        return Ok(report);
+        return Ok(ColdPlanOutcome::Empty(Box::new(report)));
+    }
+
+    Ok(ColdPlanOutcome::Ready(Box::new(PreparedColdRun {
+        t_start,
+        discovery_ms,
+        parsed_cov_reports,
+        validated_fail_under,
+        resolved_cov_config,
+        effective_cov_sysmon,
+        pyrn_cfg,
+        merged_env,
+        effective_python_exe,
+        env_addopts,
+        env_pythonpath,
+        resolved_targets,
+        grouping,
+        needs_sqlite_template,
+        cache,
+        last_failed_store,
+        history,
+        initial_budget,
+        priority_files,
+        files,
+        nodeid_filters_by_file,
+        worker_extra_args,
+        conftest_seed_dir,
+        extra_conftest_seeds,
+        worker_groups,
+        inventory_groups,
+        learn_collection_reflection,
+        reflection_hints,
+        scopes,
+        queue,
+        herm_units,
+        sqlite_units,
+        has_serial,
+        cold_progress,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_prepared_cold_run(
+    plan: PreparedColdRun,
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
+    cold_cache: ColdCache<'_>,
+    emit_run_finished: bool,
+    streamed_live_out: Option<&mut bool>,
+) -> Result<RunReport> {
+    let PreparedColdRun {
+        t_start,
+        discovery_ms,
+        parsed_cov_reports,
+        validated_fail_under,
+        resolved_cov_config,
+        effective_cov_sysmon,
+        pyrn_cfg,
+        merged_env,
+        effective_python_exe,
+        env_addopts,
+        env_pythonpath,
+        resolved_targets,
+        grouping,
+        needs_sqlite_template,
+        mut cache,
+        mut last_failed_store,
+        mut history,
+        initial_budget,
+        priority_files,
+        mut files,
+        nodeid_filters_by_file,
+        mut worker_extra_args,
+        conftest_seed_dir,
+        extra_conftest_seeds,
+        worker_groups,
+        inventory_groups,
+        learn_collection_reflection,
+        reflection_hints,
+        scopes,
+        mut queue,
+        mut herm_units,
+        mut sqlite_units,
+        mut has_serial,
+        mut cold_progress,
+    } = plan;
+    if needs_sqlite_template {
+        let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
+        cache = CacheLayout::prepare(
+            cfg.cache_dir.as_deref(),
+            cfg.role,
+            &cfg.project_root,
+            &cfg.python_exe,
+            &migrations_hash,
+        )?;
     }
 
     if let Some(flag) = streamed_live_out {
@@ -2201,7 +2533,7 @@ async fn execute_cold_run_inner(
         worker_script: cache.worker_script.clone(),
         config_file,
         conftest_seed_dir,
-        extra_conftest_seeds: seeds.collect(),
+        extra_conftest_seeds,
         markers: cfg.markers.clone(),
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
@@ -2290,7 +2622,14 @@ async fn execute_cold_run_inner(
     let t_pool = Instant::now();
     let mut primed = None;
     if let Some(scopes) = scopes {
-        let lane = if sqlite_units > 0 {
+        if let Some(ref cp) = cold_progress {
+            cp.progress().set_phase("verifying fixtures");
+        }
+        let lane = if sqlite_units > 0
+            || files
+                .iter()
+                .any(|file| file.lane == ResourceLane::SqliteDjango)
+        {
             ResourceLane::SqliteDjango
         } else {
             ResourceLane::Hermetic
@@ -2306,7 +2645,23 @@ async fn execute_cold_run_inner(
             () = interrupt.recv() => bail!("test run interrupted during fixture discovery"),
         };
         if grouping.verify(&mut files, &first) {
-            (queue, herm_units, sqlite_units) = build(&files, scopes);
+            (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+                &files,
+                &history,
+                initial_budget.selected_workers,
+                cfg.shard_heavy,
+                &nodeid_filters_by_file,
+                exclude_nodeids_by_file,
+                priority_files.as_ref(),
+                cfg.priority_empty_candidates.as_ref(),
+                scopes,
+                &worker_groups,
+                inventory_groups.as_ref(),
+                crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
+                    .is_some_and(module_fixture_sharding_enabled),
+                reflection_hints.as_ref(),
+            );
+            has_serial = queue.has_serial_external();
         }
         primed = first.pop();
     }
@@ -2349,6 +2704,16 @@ async fn execute_cold_run_inner(
     if lanes.is_empty() {
         lanes.push(ResourceLane::Hermetic);
     }
+    // If verification failed to split a package group containing a SerialExternal
+    // file (leaving zero parallel units), retire the incompatible primed worker
+    // before spawning the final lane set.
+    if let Some(worker) = primed.take() {
+        if lanes.first() == Some(&worker.lane) {
+            primed = Some(worker);
+        } else {
+            worker.graceful_shutdown().await;
+        }
+    }
 
     if cold_cache.trace_for_seed_only
         && cfg.trace
@@ -2382,6 +2747,15 @@ async fn execute_cold_run_inner(
             queue.prefer_item_checks(checks, herm_w, &spawn_spec.extra_pytest_args);
         }
     }
+    if let Some(tainted_files) = cold_cache.untraced_tainted_files
+        && cfg.trace
+        && !cfg.collect_only
+        && !cfg.failed_first
+        && !cfg.last_failed
+        && cfg.maxfail.is_none_or(|limit| limit == 0)
+    {
+        queue.prefer_cacheable_before_tainted(tainted_files);
+    }
 
     if !cfg.collect_only && !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some()) {
         queue.prepare_progress_estimates(&files);
@@ -2410,14 +2784,23 @@ async fn execute_cold_run_inner(
             t_start,
             cov_shard_dir.as_deref(),
             cold_cache,
+            cold_progress.as_ref().map(|cp| Arc::clone(cp.progress())),
         ))
         .await?;
 
+    if !surviving_workers.is_empty()
+        && let Some(ref cp) = cold_progress
+    {
+        cp.progress().set_phase("finalizing sessions");
+    }
     finalize_worker_sessions(surviving_workers, &mut report, cfg).await;
 
     // Merge isolated per-worker sysmon coverage shards AND generate all requested reports +
     // enforce CLI/config `fail_under` inside ONE single Python subprocess.
     if let Some(ref shard_dir) = cov_shard_dir {
+        if let Some(ref cp) = cold_progress {
+            cp.progress().set_phase("merging coverage");
+        }
         let target_cov = cfg
             .cov_out
             .clone()
@@ -2541,6 +2924,10 @@ async fn execute_cold_run_inner(
         crate::diagnostics::emit_ndjson_run_finished(&report);
     }
 
+    if let Some(ref mut cp) = cold_progress {
+        cp.finish();
+    }
+
     Ok(report)
 }
 
@@ -2651,6 +3038,7 @@ struct PoolExecState {
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
     trace_for_seed_only: bool,
     poll_seed_veto: bool,
+    untraced_tainted_files: Option<Arc<BTreeSet<String>>>,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
     shared_collected: Arc<Mutex<Vec<String>>>,
@@ -2674,10 +3062,12 @@ struct PoolExecState {
     effective_maxfail: Option<usize>,
     collect_only: bool,
     progress: Arc<LiveProgress>,
+    owns_progress: bool,
     progress_ticker: Option<tokio::task::JoinHandle<()>>,
     cov_filters: CoverageFilterOptions,
     run_cov_shard_dir: Option<PathBuf>,
     ndjson_emitted: Arc<Mutex<HashSet<String>>>,
+    stdout_sink: Option<SharedStdoutSink>,
 }
 
 /// Releases one still-booting general-lane slot as soon as the worker pops its first unit or exits.
@@ -2704,6 +3094,7 @@ impl Drop for BootSlotGuard {
 }
 
 impl PoolExecState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mut queue: AffinityWorkQueue,
         spawn_spec: &WorkerSpawnSpec,
@@ -2711,22 +3102,63 @@ impl PoolExecState {
         workers_requested: usize,
         t_start: Instant,
         run_cov_shard_dir: Option<&Path>,
+        daemon_stream: Option<DaemonStreamSender>,
+        stdout_sink: Option<SharedStdoutSink>,
+        cold_progress: Option<Arc<LiveProgress>>,
     ) -> Self {
         let total_units = queue.remaining();
         let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
         let collect_only = cfg.collect_only;
-        let mut progress = LiveProgress::for_run(cfg, workers_requested, total_units, t_start);
-        if progress.is_enabled() && !collect_only {
-            let mut estimates = queue.take_progress_estimates();
-            if estimates.is_empty() && total_units > 0 {
-                // Direct execute_on_pool callers can supply a queue without discovery data.
-                queue.prepare_progress_estimates(&[]);
-                estimates = queue.take_progress_estimates();
+        let (progress, owns_progress) = match (daemon_stream, cold_progress) {
+            (Some(sender), _) => {
+                let mut progress = LiveProgress::for_daemon_server(
+                    workers_requested,
+                    total_units,
+                    collect_only,
+                    t_start,
+                    sender,
+                );
+                if progress.tracks_collection() && !collect_only {
+                    let mut estimates = queue.take_progress_estimates();
+                    if estimates.is_empty() && total_units > 0 {
+                        // Direct execute_on_pool callers can supply a queue without discovery data.
+                        queue.prepare_progress_estimates(&[]);
+                        estimates = queue.take_progress_estimates();
+                    }
+                    progress.set_estimates(estimates);
+                }
+                (Arc::new(progress), true)
             }
-            progress.set_estimates(estimates);
-        }
-        let progress = Arc::new(progress);
-        let progress_ticker = if progress.is_enabled() {
+            (None, Some(progress)) => {
+                let estimates = if progress.tracks_collection() && !collect_only {
+                    let mut estimates = queue.take_progress_estimates();
+                    if estimates.is_empty() && total_units > 0 {
+                        queue.prepare_progress_estimates(&[]);
+                        estimates = queue.take_progress_estimates();
+                    }
+                    estimates
+                } else {
+                    HashMap::new()
+                };
+                progress.prepare_run_plan(workers_requested, total_units, estimates);
+                (progress, false)
+            }
+            (None, None) => {
+                let mut progress =
+                    LiveProgress::for_run(cfg, workers_requested, total_units, t_start);
+                if progress.tracks_collection() && !collect_only {
+                    let mut estimates = queue.take_progress_estimates();
+                    if estimates.is_empty() && total_units > 0 {
+                        // Direct execute_on_pool callers can supply a queue without discovery data.
+                        queue.prepare_progress_estimates(&[]);
+                        estimates = queue.take_progress_estimates();
+                    }
+                    progress.set_estimates(estimates);
+                }
+                (Arc::new(progress), true)
+            }
+        };
+        let progress_ticker = if owns_progress && progress.is_enabled() {
             let interval = progress.tick_interval();
             let progress = Arc::downgrade(&progress);
             Some(tokio::spawn(async move {
@@ -2761,6 +3193,7 @@ impl PoolExecState {
             item_checks: None,
             trace_for_seed_only: false,
             poll_seed_veto: false,
+            untraced_tainted_files: None,
             shared_results: Arc::new(Mutex::new(Vec::new())),
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
@@ -2783,10 +3216,12 @@ impl PoolExecState {
             effective_maxfail,
             collect_only,
             progress,
+            owns_progress,
             progress_ticker,
             cov_filters,
             run_cov_shard_dir: run_cov_shard_dir.map(Path::to_path_buf),
             ndjson_emitted: Arc::new(Mutex::new(HashSet::new())),
+            stdout_sink,
         }
     }
 
@@ -2838,6 +3273,7 @@ impl PoolExecState {
         let trace = cfg.trace;
         let trace_for_seed_only = self.trace_for_seed_only;
         let poll_seed_veto = self.poll_seed_veto;
+        let untraced_tainted_files = self.untraced_tainted_files.clone();
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let reflect_symbol_lines = cfg.reflect_symbol_lines.clone().map(Arc::new);
@@ -2853,6 +3289,7 @@ impl PoolExecState {
             .map(|s| Arc::new(s.iter().cloned().collect()));
 
         let testrun_uid = self.testrun_uid.clone();
+        let stdout_sink = self.stdout_sink.clone();
         let stream_observer = current_stream_observer();
         tokio::spawn(async move {
             let fut = run_worker_loop(
@@ -2892,6 +3329,7 @@ impl PoolExecState {
                 trace,
                 trace_for_seed_only,
                 poll_seed_veto,
+                untraced_tainted_files,
                 trace_granularity,
                 trace_symbols,
                 reflect_symbol_lines,
@@ -2902,6 +3340,7 @@ impl PoolExecState {
                 prog,
                 explicit_init_paths,
                 item_checks,
+                stdout_sink,
             );
             if let Some(observer) = stream_observer {
                 ACTIVE_STREAM_OBSERVER.scope(observer, fut).await
@@ -3174,7 +3613,7 @@ impl PoolExecState {
                             let chosen_idx = worker_pool.iter().rposition(|cand| {
                                 worker_compatible_with_paths(
                                     &cand.loaded_subdir_conftests,
-                                    cand.needs_recycle(),
+                                    cand.needs_recycle() || (cfg.trace && cand.ran_untraced_unit),
                                     paths,
                                     &conftest_scopes_snap,
                                 )
@@ -3204,6 +3643,7 @@ impl PoolExecState {
                                     } else {
                                         format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}#{idx}>")
                                     };
+                                    self.progress.emit_teardown_error(&nodeid, &raw_wid);
                                     if cfg.ndjson {
                                         self.ndjson_emitted.lock().await.insert(nodeid.clone());
                                         emit_stream(&StreamEvent::TestFinished {
@@ -3239,13 +3679,14 @@ impl PoolExecState {
                                     },
                                     Err(_) => (spawn_spec.clone(), Arc::clone(listener)),
                                 };
-                                let Ok(fresh_w) = spawn_worker_with_generation(
+                                let Ok(fresh_w) = spawn_worker_with_generation_and_sink(
                                     &rspec,
                                     &rlst,
                                     slot,
                                     lane,
                                     prev_restarts,
                                     next_gen,
+                                    self.stdout_sink.clone(),
                                 )
                                 .await
                                 else {
@@ -3372,6 +3813,12 @@ impl PoolExecState {
                                 if cfg.trace {
                                     self.shared_audit_callback.store(true, Ordering::Release);
                                 }
+                                self.progress.emit_worker_fault(
+                                    &w.worker_id,
+                                    rerun.fault_kind.unwrap_or("crashed"),
+                                    rerun.blamed_nodeid.clone(),
+                                    0,
+                                );
                                 if cfg.ndjson {
                                     emit_stream(&StreamEvent::WorkerFault {
                                         worker_id: w.worker_id.clone(),
@@ -3402,13 +3849,14 @@ impl PoolExecState {
                                 let wid = w.worker_id.clone();
                                 w.hard_kill().await;
                                 if prev_restarts < MAX_RESTARTS_PER_SLOT
-                                    && let Ok(new_w) = spawn_worker_with_generation(
+                                    && let Ok(new_w) = spawn_worker_with_generation_and_sink(
                                         spawn_spec,
                                         listener,
                                         slot,
                                         lane,
                                         prev_restarts + 1,
                                         next_gen,
+                                        self.stdout_sink.clone(),
                                     )
                                     .await
                                 {
@@ -3433,17 +3881,22 @@ impl PoolExecState {
                 // Only the global pass's deferred cases need publishing. Inline retries
                 // and TTY progress have already counted their outcomes. If a worker
                 // never returned a verdict, leave that record for the final report.
-                if cfg.log_progress.is_some() && self.progress.is_enabled() {
+                if (cfg.log_progress.is_some() && self.progress.is_enabled())
+                    || self.progress.is_daemon_streaming()
+                {
                     for &index in rerun_map.values().flatten() {
                         let record = &all_results[index];
                         if record.attempts > cfg.reruns
                             || matches!(record.outcome, TestOutcome::Flaky | TestOutcome::TimedOut)
                         {
-                            self.progress.on_worker_result(
+                            self.progress.on_worker_result_event(
                                 record.outcome,
                                 &record.nodeid,
                                 record.total_ms,
+                                &record.worker_id,
+                                record.fast_path,
                                 false,
+                                true,
                             );
                         }
                     }
@@ -3470,7 +3923,9 @@ impl PoolExecState {
         if let Some(ticker) = self.progress_ticker {
             ticker.abort();
         }
-        self.progress.finish();
+        if self.owns_progress {
+            self.progress.finish();
+        }
 
         // Build deterministic final report.
         all_results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
@@ -3702,6 +4157,7 @@ async fn spawn_and_execute_cold_streaming(
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
     cold_cache: ColdCache<'_>,
+    cold_progress: Option<Arc<LiveProgress>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     spawn_and_execute_cold_streaming_with_cancel(
         base_spec,
@@ -3717,6 +4173,7 @@ async fn spawn_and_execute_cold_streaming(
         run_cov_shard_dir,
         cold_cache,
         None,
+        cold_progress,
     )
     .await
 }
@@ -3736,6 +4193,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     run_cov_shard_dir: Option<&Path>,
     cold_cache: ColdCache<'_>,
     cancel_notify: Option<Arc<Notify>>,
+    cold_progress: Option<Arc<LiveProgress>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     let expected_count = lanes.len();
     let total_units = queue.remaining();
@@ -3755,11 +4213,22 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     respawn_spec.port = respawn_port;
 
     let first_slot = usize::from(primed.is_some());
+    let boot_count = expected_count.saturating_sub(first_slot);
+    if boot_count > 0
+        && let Some(ref progress) = cold_progress
+    {
+        let label = if boot_count == 1 {
+            "booting 1 worker".to_owned()
+        } else {
+            format!("booting {boot_count} workers")
+        };
+        progress.set_phase(&label);
+    }
     let prepared = primed
         .as_ref()
         .and_then(|worker| worker.sandbox.pycache_prefix.as_deref());
     let launched_vec =
-        launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot, prepared)?;
+        launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot, prepared, None)?;
     let mut booting: HashMap<String, LaunchedWorker> = HashMap::with_capacity(expected_count);
     for lw in launched_vec {
         booting.insert(lw.worker_id.clone(), lw);
@@ -3776,6 +4245,9 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         expected_count,
         t_start,
         run_cov_shard_dir,
+        None,
+        None,
+        cold_progress,
     );
     if !cfg.collect_only && cfg.maxfail.is_none() {
         state
@@ -3787,6 +4259,10 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     state.trace_for_seed_only = cold_cache.trace_for_seed_only;
     state.poll_seed_veto =
         cold_cache.trace_for_seed_only && expected_count > 1 && !cfg.collect_only;
+    state.untraced_tainted_files = cold_cache
+        .untraced_tainted_files
+        .filter(|s| !s.is_empty())
+        .map(|s| Arc::new(s.clone()));
     state.item_checks = cold_cache
         .item_checks
         .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
@@ -3813,6 +4289,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                 tests_cached: 0,
             });
         }
+        state.progress.activate_run_plan();
         handles.push(state.spawn_worker_task(
             worker,
             &respawn_spec,
@@ -3934,11 +4411,13 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         loaded_subdir_conftests: BTreeSet::new(),
                         tainted_dynamic_plugin: false,
                         output_closed: false,
+                        ran_untraced_unit: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
                         independent_conftests: hello.independent_conftests,
                         unverified_audit_callback: hello.unverified_audit_callback,
                     };
+                    state.progress.activate_run_plan();
                     handles.push(state.spawn_worker_task(
                         live,
                         &respawn_spec,
@@ -3992,11 +4471,13 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
                     output_closed: false,
+                    ran_untraced_unit: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
                     unverified_audit_callback: hello.unverified_audit_callback,
                 };
+                state.progress.activate_run_plan();
                 handles.push(state.spawn_worker_task(
                     live,
                     &respawn_spec,
@@ -4056,11 +4537,13 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
                     output_closed: false,
+                    ran_untraced_unit: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
                     unverified_audit_callback: hello.unverified_audit_callback,
                 };
+                state.progress.activate_run_plan();
                 handles.push(state.spawn_worker_task(
                     live,
                     &respawn_spec,
@@ -4169,6 +4652,42 @@ pub(crate) async fn execute_on_pool_with_session_finalization(
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
 ) -> Result<(RunReport, Vec<LiveWorker>, bool)> {
+    execute_on_pool_with_daemon_stream(
+        workers,
+        queue,
+        spawn_spec,
+        listener,
+        cfg,
+        changed_paths,
+        mode,
+        worker_limit_reason,
+        discovery_ms,
+        pool_ready_ms,
+        t_start,
+        run_cov_shard_dir,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_on_pool_with_daemon_stream(
+    workers: Vec<LiveWorker>,
+    queue: AffinityWorkQueue,
+    spawn_spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    cfg: &RunConfig,
+    changed_paths: &[String],
+    mode: &str,
+    worker_limit_reason: &str,
+    discovery_ms: u64,
+    pool_ready_ms: u64,
+    t_start: Instant,
+    run_cov_shard_dir: Option<&Path>,
+    daemon_stream: Option<DaemonStreamSender>,
+    stdout_sink: Option<SharedStdoutSink>,
+) -> Result<(RunReport, Vec<LiveWorker>, bool)> {
     let workers_requested = workers.len();
     if !changed_paths.is_empty() {
         let mut prefixes = BTreeSet::new();
@@ -4198,6 +4717,9 @@ pub(crate) async fn execute_on_pool_with_session_finalization(
         workers_requested,
         t_start,
         run_cov_shard_dir,
+        daemon_stream,
+        stdout_sink,
+        None,
     );
     let mut handles = Vec::with_capacity(workers.len());
     for worker in workers {
@@ -4428,6 +4950,7 @@ async fn run_worker_loop(
     mut trace: bool,
     trace_for_seed_only: bool,
     poll_seed_veto: bool,
+    untraced_tainted_files: Option<Arc<BTreeSet<String>>>,
     trace_granularity: String,
     trace_symbols: bool,
     reflect_symbol_lines: Option<Arc<crate::protocol::ReflectSymbolLinesMap>>,
@@ -4438,6 +4961,7 @@ async fn run_worker_loop(
     progress: Arc<LiveProgress>,
     explicit_init_paths: Option<Arc<Vec<String>>>,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> (Option<LiveWorker>, WorkerStats) {
     let mut stats = WorkerStats {
         worker_id: worker.worker_id.clone(),
@@ -4563,6 +5087,8 @@ async fn run_worker_loop(
                     &ndjson_emitted,
                     &audit_callback_flag,
                     trace,
+                    &progress,
+                    stdout_sink.clone(),
                 )
                 .await
                 else {
@@ -4575,7 +5101,10 @@ async fn run_worker_loop(
             PopDecision::Done => break,
         };
         did_work = true;
-        let _busy_guard = progress.worker_busy_guard();
+        let _busy_guard = progress.worker_busy_guard_for_unit(
+            &worker.worker_id,
+            unit.paths.first().map(String::as_str).unwrap_or(""),
+        );
 
         // The flags only transition to true. Once any is set the
         // unified runner cannot store any results from this invocation.
@@ -4591,6 +5120,48 @@ async fn run_worker_loop(
         {
             trace = false;
             trace_backend_tracker.record(None);
+        }
+        let inventory_session = !collection.inventory_splits.is_empty();
+        let unit_all_tainted = trace
+            && !inventory_session
+            && untraced_tainted_files.as_ref().is_some_and(|set| {
+                !unit.paths.is_empty() && unit.paths.iter().all(|p| set.contains(p))
+            });
+        // Never execute a traced cacheable unit on a worker that previously ran
+        // untraced code (which could have populated memoized dependency caches).
+        if trace && !unit_all_tainted && worker.ran_untraced_unit {
+            queue.lock().await.push_front(unit);
+            let Some(fresh_w) = recycle_slot_worker(
+                worker,
+                &spawn_spec,
+                &listener,
+                &queue,
+                &results,
+                &collect_errors,
+                &warning_store,
+                &failure_count,
+                maxfail,
+                &maxfail_notify,
+                ndjson,
+                &ndjson_emitted,
+                &audit_callback_flag,
+                trace,
+                &progress,
+                stdout_sink.clone(),
+            )
+            .await
+            else {
+                return (None, stats);
+            };
+            worker = fresh_w;
+            pending_changed_paths.clear();
+            sent_reflect_lines =
+                boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
+            continue;
+        }
+        let unit_trace = trace && !unit_all_tainted;
+        if trace && !unit_trace {
+            worker.ran_untraced_unit = true;
         }
         let changed_to_send = std::mem::take(&mut pending_changed_paths);
         for p in &changed_to_send {
@@ -4625,7 +5196,7 @@ async fn run_worker_loop(
             exclude_nodeids: unit.exclude_nodeids.clone().map(Box::new),
             fast_path,
             changed_paths: changed_to_send,
-            trace,
+            trace: unit_trace,
             trace_granularity: trace_granularity.clone(),
             trace_symbols,
             reflect_symbol_lines: unit_reflect_lines,
@@ -4644,7 +5215,7 @@ async fn run_worker_loop(
 
         let mut checks = match &item_checks {
             Some(pending)
-                if trace
+                if unit_trace
                     && stats.restarts == 0
                     && !worker.tainted_dynamic_plugin
                     && worker.unverified_audit_callback == Some(false) =>
@@ -4653,8 +5224,7 @@ async fn run_worker_loop(
             }
             _ => BTreeMap::new(),
         };
-        let inventory_session = !collection.inventory_splits.is_empty();
-        let mut poll_seed_veto = trace && poll_seed_veto && !inventory_session;
+        let mut poll_seed_veto = unit_trace && poll_seed_veto && !inventory_session;
         let mut dispatch = crate::scheduler::InventorySession::default();
         let wire = CheckedRunUnit {
             testrun_uid: &testrun_uid,
@@ -4672,6 +5242,7 @@ async fn run_worker_loop(
                 &spawn_spec,
                 &listener,
                 &send_err.to_string(),
+                stdout_sink.clone(),
             )
             .await
             {
@@ -4914,7 +5485,7 @@ async fn run_worker_loop(
                         if unit_id != unit.unit_id || current_test.is_some() {
                             checks.clear();
                         }
-                        progress.on_test_started(&nodeid);
+                        progress.on_worker_test_started(&worker.worker_id, &nodeid);
                         current_test = Some(nodeid);
                     }
                     hit @ WorkerEvent::TestResult {
@@ -4964,7 +5535,15 @@ async fn run_worker_loop(
                         }
                         let defer_result =
                             reruns > 0 && outcome.is_failure() && outcome != TestOutcome::TimedOut;
-                        progress.on_worker_result(outcome, &nodeid, total_ms, defer_result);
+                        progress.on_worker_result_event(
+                            outcome,
+                            &nodeid,
+                            total_ms,
+                            &worker.worker_id,
+                            used_fp,
+                            defer_result,
+                            false,
+                        );
                         if ndjson && !defer_result {
                             ndjson_emitted.lock().await.insert(nodeid.clone());
                             emit_stream(&StreamEvent::TestFinished {
@@ -5012,6 +5591,7 @@ async fn run_worker_loop(
                         trace_backend,
                         collected_shared_reflection,
                         collection_reflection_paths,
+                        untraced_monitoring_suspended,
                         ..
                     } => {
                         if dispatch.awaiting_ack() {
@@ -5019,7 +5599,10 @@ async fn run_worker_loop(
                                 Some(("crashed", "unacknowledged inventory assignment".to_owned()));
                             break;
                         }
-                        if trace && unit_needs_backend {
+                        if untraced_monitoring_suspended {
+                            worker.ran_untraced_unit = true;
+                        }
+                        if unit_trace && unit_needs_backend {
                             trace_backend_tracker.record(if unit_id == unit.unit_id {
                                 trace_backend.as_deref()
                             } else {
@@ -5129,7 +5712,11 @@ async fn run_worker_loop(
                 && !unit_finished
                 && !worker.tainted_dynamic_plugin
                 && !collected_nodeids.is_empty()
-                && dynamic_plugin_flag.load(Ordering::Acquire)
+                && (dynamic_plugin_flag.load(Ordering::Acquire)
+                    || audit_callback_flag.load(Ordering::Acquire)
+                    || session_finalization_flag
+                        .needs_results
+                        .load(Ordering::Acquire))
             {
                 // Give a peer already running a long unit the same veto as
                 // the next dispatch. No acknowledgement or per-test wait.
@@ -5140,7 +5727,7 @@ async fn run_worker_loop(
             }
         }
 
-        if trace && unit_needs_backend && !unit_finished {
+        if unit_trace && unit_needs_backend && !unit_finished {
             trace_backend_tracker.record(None);
         }
 
@@ -5185,11 +5772,14 @@ async fn run_worker_loop(
                 } else if maxfail.is_some() {
                     unit_failures_to_verify.push(culprit_nodeid.clone());
                 }
-                progress.on_worker_result(
+                progress.on_worker_result_event(
                     outcome,
                     culprit_nodeid,
                     dur,
+                    &worker.worker_id,
+                    false,
                     reruns > 0 && outcome != TestOutcome::TimedOut,
+                    false,
                 );
                 results.lock().await.push(TestRecord {
                     nodeid: culprit_nodeid.clone(),
@@ -5328,6 +5918,7 @@ async fn run_worker_loop(
                 progress.on_unit_finished();
             }
 
+            progress.emit_worker_fault(&worker.worker_id, kind, blamed.clone(), requeued_count);
             if ndjson {
                 emit_stream(&StreamEvent::WorkerFault {
                     worker_id: worker.worker_id.clone(),
@@ -5361,7 +5952,15 @@ async fn run_worker_loop(
 
             if abort_flag.load(Ordering::Acquire)
                 || (maxfail_reached(&failure_count, maxfail) && unit_failures_to_verify.is_empty())
-                || !try_respawn(&mut worker, &mut stats, &spawn_spec, &listener, &reason).await
+                || !try_respawn(
+                    &mut worker,
+                    &mut stats,
+                    &spawn_spec,
+                    &listener,
+                    &reason,
+                    stdout_sink.clone(),
+                )
+                .await
             {
                 worker_alive = false;
                 queue.lock().await.unregister_worker_slot(worker.slot_index);
@@ -5453,6 +6052,8 @@ async fn run_worker_loop(
                                 &ndjson_emitted,
                                 &audit_callback_flag,
                                 trace,
+                                &progress,
+                                stdout_sink.clone(),
                             )
                             .await
                             else {
@@ -5544,6 +6145,12 @@ async fn run_worker_loop(
                             if trace {
                                 audit_callback_flag.store(true, Ordering::Release);
                             }
+                            progress.emit_worker_fault(
+                                &worker.worker_id,
+                                rerun.fault_kind.unwrap_or("crashed"),
+                                rerun.blamed_nodeid.clone(),
+                                0,
+                            );
                             if ndjson {
                                 emit_stream(&StreamEvent::WorkerFault {
                                     worker_id: worker.worker_id.clone(),
@@ -5583,6 +6190,7 @@ async fn run_worker_loop(
                                 &spawn_spec,
                                 &listener,
                                 "inline flake rerun fault",
+                                stdout_sink.clone(),
                             )
                             .await
                             {
@@ -5613,7 +6221,15 @@ async fn run_worker_loop(
 
                 // Publish each resolved retry once, outside the shared results lock.
                 for (nodeid, (outcome, duration_ms)) in retry_log {
-                    progress.on_worker_result(outcome, &nodeid, duration_ms, false);
+                    progress.on_worker_result_event(
+                        outcome,
+                        &nodeid,
+                        duration_ms,
+                        &worker.worker_id,
+                        false,
+                        false,
+                        true,
+                    );
                 }
 
                 if ndjson {
@@ -5672,6 +6288,8 @@ async fn recycle_slot_worker(
     ndjson_emitted: &Arc<Mutex<HashSet<String>>>,
     audit_callback_flag: &AtomicBool,
     trace: bool,
+    progress: &LiveProgress,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> Option<LiveWorker> {
     let slot = worker.slot_index;
     let lane = worker.lane;
@@ -5696,6 +6314,7 @@ async fn recycle_slot_worker(
             } else {
                 format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}#{idx}>")
             };
+            progress.emit_teardown_error(&nodeid, &wid);
             if ndjson {
                 ndjson_emitted.lock().await.insert(nodeid.clone());
                 emit_stream(&StreamEvent::TestFinished {
@@ -5733,7 +6352,17 @@ async fn recycle_slot_worker(
         },
         Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
     };
-    match spawn_worker_with_generation(&rspec, &rlst, slot, lane, prev_restarts, next_gen).await {
+    match spawn_worker_with_generation_and_sink(
+        &rspec,
+        &rlst,
+        slot,
+        lane,
+        prev_restarts,
+        next_gen,
+        stdout_sink,
+    )
+    .await
+    {
         Ok(new_w) => {
             queue
                 .lock()
@@ -5759,6 +6388,7 @@ async fn try_respawn(
     spawn_spec: &WorkerSpawnSpec,
     fallback_listener: &Arc<Mutex<TcpListener>>,
     _reason: &str,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> bool {
     if worker.restarts >= MAX_RESTARTS_PER_SLOT {
         return false;
@@ -5778,13 +6408,14 @@ async fn try_respawn(
         },
         Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
     };
-    match spawn_worker_with_generation(
+    match spawn_worker_with_generation_and_sink(
         &respawn_spec,
         &respawn_listener,
         worker.slot_index,
         worker.lane,
         next_restarts,
         next_gen,
+        stdout_sink,
     )
     .await
     {
@@ -6729,6 +7360,7 @@ mod tests {
             None,
             ColdCache::default(),
             Some(cancel),
+            None,
         )
         .await;
         let _ = trigger_task.await;

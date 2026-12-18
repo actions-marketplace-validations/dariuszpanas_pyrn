@@ -16,6 +16,7 @@ class WorkerServices(NamedTuple):
     """Worker-owned trace and import state shared with this module."""
 
     without_active_tracer: Callable[[], Any]
+    without_migration_call_monitoring: Callable[[], Any]
     env_get: Callable[[str], str | None]
     environment: Callable[[frozenset[str]], dict[str, str]]
     is_under_dir: Callable[[str, str], bool]
@@ -865,18 +866,22 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
     ) -> str:
         t0 = time.perf_counter()
 
-        def create_without_template() -> str:
+        def create_without_template(allow_snapshot: list[bool] | None = None) -> str:
             previous_build = in_template_build[0]
             in_template_build[0] = True
+            mig_state = [True]
             try:
-                return original_create_test_db(
-                    self,
-                    verbosity=verbosity,
-                    autoclobber=autoclobber,
-                    serialize=serialize,
-                    keepdb=keepdb,
-                )
+                with worker.without_migration_call_monitoring() as mig_state:
+                    return original_create_test_db(
+                        self,
+                        verbosity=verbosity,
+                        autoclobber=autoclobber,
+                        serialize=serialize,
+                        keepdb=keepdb,
+                    )
             finally:
+                if allow_snapshot is not None:
+                    allow_snapshot[0] = mig_state[0]
                 in_template_build[0] = previous_build
 
         _close_active_sqlite_snapshot(self.connection)
@@ -977,21 +982,24 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             if cloned is not None:
                 return cloned
 
-            result = create_without_template()
+            allow_snapshot = [True]
+            result = create_without_template(allow_snapshot)
 
             stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
             stats["db_template_hit"] = False
 
-            # Save snapshot atomically for subsequent workers and future runs.
-            try:
-                self.connection.ensure_connection()
-                if tpl == _qualified_sqlite_template(template_path, self.connection):
-                    remember_snapshot()
-                    with worker.without_active_tracer():
-                        _snapshot_sqlite_connection(self.connection.connection, tpl)
-                        _cleanup_stale_sqlite_templates(template_path, keep_path=tpl)
-            except Exception:
-                pass
+            # Save snapshot atomically for subsequent workers and future runs, unless
+            # a migration recorded a dynamic taint that template cloning would hide.
+            if allow_snapshot[0]:
+                try:
+                    self.connection.ensure_connection()
+                    if tpl == _qualified_sqlite_template(template_path, self.connection):
+                        remember_snapshot()
+                        with worker.without_active_tracer():
+                            _snapshot_sqlite_connection(self.connection.connection, tpl)
+                            _cleanup_stale_sqlite_templates(template_path, keep_path=tpl)
+                except Exception:
+                    pass
 
             return result
         finally:
@@ -1107,32 +1115,39 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
                 return None
 
             in_template_build[0] = True
+            mig_state = [True]
             try:
-                res = original_migrate_handle(self, *args, **options)
+                with worker.without_migration_call_monitoring() as mig_state:
+                    res = original_migrate_handle(self, *args, **options)
             finally:
                 in_template_build[0] = False
+            allow_migrate_snapshot = mig_state[0]
 
             stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
 
-            # Atomically snapshot the freshly migrated file-backed SQLite DB.
-            try:
-                if tpl_migrate != _qualified_sqlite_template(
-                    template_path, conn, migrate_options=options
-                ):
-                    return res
-                with worker.without_active_tracer():
-                    if getattr(conn, "connection", None) is not None:
-                        _snapshot_sqlite_connection(conn.connection, tpl_migrate)
-                    elif db_path.is_file():
-                        src_conn = sqlite3.connect(str(db_path))
-                        try:
-                            _snapshot_sqlite_connection(src_conn, tpl_migrate)
-                        finally:
-                            src_conn.close()
-                    if _is_nonempty_sqlite_file(tpl_migrate):
-                        _cleanup_stale_sqlite_templates(template_path, keep_path=tpl_migrate)
-            except Exception:
-                pass
+            # Atomically snapshot the freshly migrated file-backed SQLite DB unless
+            # the migration recorded a dynamic taint that cloning would hide.
+            if allow_migrate_snapshot:
+                try:
+                    if tpl_migrate != _qualified_sqlite_template(
+                        template_path, conn, migrate_options=options
+                    ):
+                        return res
+                    with worker.without_active_tracer():
+                        if getattr(conn, "connection", None) is not None:
+                            _snapshot_sqlite_connection(conn.connection, tpl_migrate)
+                        elif db_path.is_file():
+                            src_conn = sqlite3.connect(str(db_path))
+                            try:
+                                _snapshot_sqlite_connection(src_conn, tpl_migrate)
+                            finally:
+                                src_conn.close()
+                        if _is_nonempty_sqlite_file(tpl_migrate):
+                            _cleanup_stale_sqlite_templates(
+                                template_path, keep_path=tpl_migrate
+                            )
+                except Exception:
+                    pass
 
             return res
         finally:
